@@ -1,380 +1,527 @@
+use aether_core::card_registry::{CardRegistry, RegistryPolicy, RegistryStore};
 use aether_core::orchestrator::Orchestrator;
-use aether_core::registry_store::{RegistrationEntry, RegistryStatus, RegistryStore};
-use aether_core::ExecutionStore;
-use aether_core::{Envelope, EnvelopeKind, Outcome};
+use aether_core::{ExecutionStore, Outcome};
 use axum::{
-    extract::Json,
-    http::StatusCode,
+    extract::{Json, State},
     routing::{get, post},
     Router,
 };
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
 
-/// Unique temp-file registry+execution stores (no `:memory:`).
-fn temp_db(prefix: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static C: AtomicU64 = AtomicU64::new(0);
-    let n = C.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join(format!("{prefix}-{}-{n}.db", std::process::id()))
-        .to_str()
-        .unwrap()
-        .to_string()
-}
-fn temp_registry() -> RegistryStore {
-    RegistryStore::open(&temp_db("aether-it-reg")).unwrap()
-}
-fn temp_exec() -> ExecutionStore {
-    ExecutionStore::open(&temp_db("aether-it-exec")).unwrap()
+struct AgentFixture {
+    card_url: String,
+    endpoint: String,
 }
 
-/// Echo worker: speaks the built-in-server contract — reads `payload.input`
-/// and returns `{"output": <that>}`.
-async fn start_echo_server() -> String {
+async fn agent<F>(name: &'static str, skills: Vec<&'static str>, handler: F) -> AgentFixture
+where
+    F: Fn(Value) -> Value + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let app = Router::new()
-        .route(
-            "/aether/invoke",
-            post(|Json(env): Json<Envelope>| async move {
-                let input = env
-                    .payload
-                    .get("input")
-                    .cloned()
-                    .unwrap_or(env.payload.clone());
-                (
-                    StatusCode::OK,
-                    Json(Envelope {
-                        kind: EnvelopeKind::Result,
-                        payload: serde_json::json!({ "output": input }),
-                        ..env
-                    }),
-                )
-            }),
-        )
-        .route("/health", get(|| async { StatusCode::OK }));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://127.0.0.1:{port}")
-}
-
-/// Planner: ignores input, returns a fixed DAG as `{"output": "<dag json>"}` —
-/// the shape a `Done` result takes on the built-in server.
-async fn start_planner_server(dag: serde_json::Value) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let app = Router::new()
-        .route(
-            "/aether/invoke",
-            post(move |Json(env): Json<Envelope>| {
-                let dag = dag.clone();
-                async move {
-                    let resp = Envelope {
-                        kind: EnvelopeKind::Result,
-                        payload: serde_json::json!({ "output": dag.to_string() }),
-                        ..env
-                    };
-                    (StatusCode::OK, Json(resp))
-                }
-            }),
-        )
-        .route("/health", get(|| async { StatusCode::OK }));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://127.0.0.1:{port}")
-}
-
-/// Suspending worker: `/aether/invoke` parks the run (returns a `Suspended`
-/// envelope carrying a `SuspendPayload` with non-empty session/approval ids),
-/// and `/aether/resume` completes it with `{"output": "resumed-ok"}`.
-async fn start_suspending_server() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let app = Router::new()
-        .route(
-            "/aether/invoke",
-            post(|Json(env): Json<Envelope>| async move {
-                let payload = serde_json::to_value(aether_core::SuspendPayload {
-                    session_id: "sess-1".to_string(),
-                    approval_id: "appr-1".to_string(),
-                    kind: "phase_gate".to_string(),
-                    prompt: "approve?".to_string(),
-                    gate_deadline: None,
-                })
-                .unwrap();
-                (
-                    StatusCode::OK,
-                    Json(Envelope {
-                        kind: EnvelopeKind::Suspended,
-                        payload,
-                        ..env
-                    }),
-                )
-            }),
-        )
-        .route(
-            // The body here is a `ResumeRequest`, not an `Envelope`; ignore it
-            // and return a fresh `Result` envelope.
-            "/aether/resume",
-            post(|Json(_req): Json<serde_json::Value>| async move {
-                (
-                    StatusCode::OK,
-                    Json(Envelope {
-                        id: uuid::Uuid::new_v4(),
-                        kind: EnvelopeKind::Result,
-                        payload: serde_json::json!({ "output": "resumed-ok" }),
-                        metadata: HashMap::new(),
-                    }),
-                )
-            }),
-        )
-        .route("/health", get(|| async { StatusCode::OK }));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://127.0.0.1:{port}")
-}
-
-async fn register_healthy(
-    store: &RegistryStore,
-    instance_id: &str,
-    name: &str,
-    url: &str,
-    caps: &[&str],
-) {
-    store
-        .register(RegistrationEntry {
-            instance_id: instance_id.to_string(),
-            name: name.to_string(),
-            http_url: url.to_string(),
-            capabilities: caps.iter().map(|s| s.to_string()).collect(),
-            metadata: HashMap::new(),
-            registered_at: "2026-06-23T00:00:00Z".to_string(),
-            last_health_check: None,
-            status: RegistryStatus::Unknown,
-        })
-        .await
-        .unwrap();
-    store
-        .update_health(instance_id, RegistryStatus::Healthy, "2026-06-23T00:01:00Z")
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn end_to_end_plan_and_execute() {
-    let research_url = start_echo_server().await;
-    let synth_url = start_echo_server().await;
-    let dag = serde_json::json!({
-        "nodes": [
-            { "id": "n1", "capability": "research", "depends_on": [] },
-            { "id": "n2", "capability": "synthesize", "depends_on": ["n1"] }
-        ]
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/rpc");
+    let card = json!({
+        "name": name,
+        "supportedInterfaces": [{"url":endpoint,"protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
+        "defaultInputModes": ["application/json"], "defaultOutputModes": ["application/json"],
+        "skills": skills.into_iter().map(|id| json!({"id":id,"name":id,"inputModes":["application/json"],"outputModes":["application/json"]})).collect::<Vec<_>>()
     });
-    let planner_url = start_planner_server(dag).await;
-
-    let store = temp_registry();
-    register_healthy(&store, "p1", "planner", &planner_url, &["plan"]).await;
-    register_healthy(&store, "r1", "researcher", &research_url, &["research"]).await;
-    register_healthy(&store, "s1", "writer", &synth_url, &["synthesize"]).await;
-
-    let orch = Orchestrator::new(store, temp_exec());
-    let outcome = orch
-        .submit(serde_json::json!({"goal": "summarize X"}))
-        .await;
-    match outcome {
-        // "n2" is the single terminal → v = { "n2": { "output": "summarize X" } }
-        Outcome::Success(v) => assert_eq!(v["n2"]["output"], "summarize X"),
-        other => panic!("expected Success, got {other:?}"),
+    let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> = Arc::new(handler);
+    let app = Router::new()
+        .route(
+            "/card",
+            get({
+                let card = card.clone();
+                move || async move { Json(card) }
+            }),
+        )
+        .route(
+            "/rpc",
+            post(
+                |State(handler): State<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
+                 Json(request): Json<Value>| async move {
+                    let id = request.get("id").cloned().unwrap_or(Value::Null);
+                    let result = handler(request);
+                    Json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                },
+            ),
+        )
+        .with_state(handler);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    AgentFixture {
+        card_url: format!("http://{addr}/card"),
+        endpoint,
     }
 }
 
-#[tokio::test]
-async fn submit_fails_without_planner() {
-    let store = temp_registry();
-    let orch = Orchestrator::new(store, temp_exec());
-    let outcome = orch.submit(serde_json::json!(null)).await;
-    assert!(matches!(outcome, Outcome::Failed { .. }));
-}
-
-#[tokio::test]
-async fn submit_fails_on_bad_dag_json() {
-    let planner_url = start_planner_server(serde_json::json!({"not": "a dag"})).await;
-    let store = temp_registry();
-    register_healthy(&store, "p1", "planner", &planner_url, &["plan"]).await;
-
-    let orch = Orchestrator::new(store, temp_exec());
-    let outcome = orch.submit(serde_json::json!(null)).await;
-    assert!(matches!(outcome, Outcome::Failed { .. }));
-}
-
-#[tokio::test]
-async fn recover_by_id_redrives_active_execution_after_reopen() {
-    let worker_url = start_echo_server().await;
-    let reg = temp_registry();
-    register_healthy(&reg, "w1", "worker", &worker_url, &["work"]).await;
-
-    // A two-node DAG a -> b, both capability "work".
-    let dag = serde_json::json!({
-        "nodes": [
-            { "id": "a", "capability": "work", "depends_on": [] },
-            { "id": "b", "capability": "work", "depends_on": ["a"] }
-        ]
-    });
-    let wid = uuid::Uuid::new_v4();
-    let exec_path = temp_db("aether-it-recover");
-
-    // Seed: a done, b pending — as if aether crashed after a completed.
-    {
-        let exec = ExecutionStore::open(&exec_path).unwrap();
-        exec.create_execution(
-            &wid.to_string(),
-            &dag.to_string(),
-            "null",
-            &["a".to_string(), "b".to_string()],
-        )
-        .await
-        .unwrap();
-        exec.complete_node(&wid.to_string(), "a", r#"{"v":1}"#)
-            .await
-            .unwrap();
-    } // dropped: simulate restart
-
-    let exec = ExecutionStore::open(&exec_path).unwrap();
-    let orch = Orchestrator::new(reg, exec.clone());
-
-    // Operator inspects what's recoverable — the run survived the restart.
-    let active = orch.recoverable().await.unwrap();
-    assert_eq!(active.len(), 1, "one active execution after reopen");
-    assert_eq!(active[0].workflow_id, wid.to_string());
-
-    // Operator deliberately recovers that one id.
-    let outcome = orch.recover(wid).await;
-    assert!(matches!(outcome, Outcome::Success(_)), "got {outcome:?}");
-
-    let (record, nodes) = exec
-        .load_execution(&wid.to_string())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.status, aether_core::ExecutionStatus::Succeeded);
-    assert!(
-        nodes.iter().find(|n| n.node_id == "b").unwrap().status == aether_core::NodeStatus::Done
+fn stores() -> (CardRegistry, ExecutionStore) {
+    let card_file = NamedTempFile::new().unwrap();
+    let card_path = card_file.path().to_owned();
+    std::mem::forget(card_file);
+    let exec_file = NamedTempFile::new().unwrap();
+    let exec_path = exec_file.path().to_owned();
+    std::mem::forget(exec_file);
+    let store = RegistryStore::open(card_path.to_str().unwrap()).unwrap();
+    let registry = CardRegistry::new(
+        store,
+        RegistryPolicy {
+            allow_loopback_http: true,
+            ..RegistryPolicy::default()
+        },
     );
+    (
+        registry,
+        ExecutionStore::open(exec_path.to_str().unwrap()).unwrap(),
+    )
 }
 
-#[tokio::test]
-async fn submit_persists_dag_in_shared_store() {
-    let worker_url = start_echo_server().await;
-    let dag = serde_json::json!({
-        "nodes": [ { "id": "n1", "capability": "work", "depends_on": [] } ]
-    });
-    let planner_url = start_planner_server(dag).await;
-
-    let reg = temp_registry();
-    register_healthy(&reg, "p1", "planner", &planner_url, &["plan"]).await;
-    register_healthy(&reg, "w1", "worker", &worker_url, &["work"]).await;
-
-    let exec = temp_exec();
-    let orch = Orchestrator::new(reg, exec.clone());
-    let wid = uuid::Uuid::new_v4();
-    let outcome = orch
-        .submit_with_id(wid, serde_json::json!({"goal": "x"}))
-        .await;
-    assert!(matches!(outcome, Outcome::Success(_)), "got {outcome:?}");
-
-    // The shared store still holds the run, and the spec parses back to a DAG.
-    let (record, _nodes) = exec
-        .load_execution(&wid.to_string())
-        .await
+async fn register(registry: &CardRegistry, fixture: &AgentFixture) {
+    let origin = reqwest::Url::parse(&fixture.endpoint)
         .unwrap()
+        .origin()
+        .ascii_serialization();
+    // Rebuild policy with the fixture origin allowed for card fetch and RPC validation.
+    let _ = origin;
+    registry
+        .register_or_refresh(&fixture.card_url)
+        .await
         .unwrap();
-    assert_eq!(record.status, aether_core::ExecutionStatus::Succeeded);
-    let v: serde_json::Value = serde_json::from_str(&record.workflow_spec).unwrap();
-    let parsed = aether_core::DagSpec::parse(&v).unwrap();
-    assert_eq!(parsed.nodes[0].id, "n1");
-    assert_eq!(parsed.nodes[0].capability.as_deref(), Some("work"));
 }
 
 #[tokio::test]
-async fn resume_execution_approves_parked_node_and_completes() {
-    let gate_url = start_suspending_server().await;
-    let dag = serde_json::json!({
-        "nodes": [ { "id": "gate", "capability": "approve", "depends_on": [] } ]
-    });
-    let planner_url = start_planner_server(dag).await;
-
-    let reg = temp_registry();
-    register_healthy(&reg, "p1", "planner", &planner_url, &["plan"]).await;
-    register_healthy(&reg, "g1", "gatekeeper", &gate_url, &["approve"]).await;
-
-    let exec = temp_exec();
-    let orch = Orchestrator::new(reg, exec.clone());
-    let wid = uuid::Uuid::new_v4();
-
-    // Submit parks at the gate node.
-    let outcome = orch
-        .submit_with_id(wid, serde_json::json!({ "input": "go" }))
+async fn a2a_planner_and_worker_exchange_typed_parts_and_finish_durably() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let planner = agent("planner", vec!["plan"], move |request| {
+        assert_eq!(request["params"]["message"]["parts"][1]["data"]["goal"], "demo");
+        json!({"message":{"messageId":"planner-result","role":"ROLE_AGENT","parts":[{"data":dag}],"taskId":null,"contextId":null}})
+    }).await;
+    let worker = agent("worker", vec!["work"], |request| {
+        assert_eq!(request["params"]["configuration"]["returnImmediately"], true);
+        json!({"message":{"messageId":"worker-result","role":"ROLE_AGENT","parts":[{"text":"finished"}]}})
+    }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    // Explicitly permit each fixture origin in the registry policy by using the
+    // loopback policy; card URLs and endpoints are both loopback HTTP.
+    let outcome = Orchestrator::new(registry, exec.clone())
+        .submit(json!({"goal":"demo"}))
         .await;
     assert!(
-        matches!(outcome, Outcome::Suspended { workflow_id } if workflow_id == wid),
-        "got {outcome:?}"
+        matches!(outcome, Outcome::Success(ref value) if value["work"] == "finished"),
+        "{outcome:?}"
     );
-
-    // The suspended node is surfaced by the new API.
-    let node = orch.suspended_node(wid).await.unwrap();
-    assert_eq!(node.as_deref(), Some("gate"));
-
-    // Operator approves; the run drives to completion via /aether/resume.
-    let resumed = orch
-        .resume_execution(
-            wid,
-            node.as_deref().unwrap(),
-            aether_core::ApprovalDecision::Approved,
-        )
-        .await;
-    match resumed {
-        Outcome::Success(v) => assert_eq!(v["gate"]["output"], "resumed-ok"),
-        other => panic!("expected Success, got {other:?}"),
-    }
-
-    // Durable store reflects completion.
-    let (record, nodes) = exec
-        .load_execution(&wid.to_string())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.status, aether_core::ExecutionStatus::Succeeded);
-    assert!(
-        nodes.iter().find(|n| n.node_id == "gate").unwrap().status == aether_core::NodeStatus::Done
-    );
-
-    // Nothing is parked anymore.
-    assert_eq!(orch.suspended_node(wid).await.unwrap(), None);
-}
-
-#[tokio::test]
-async fn suspended_node_returns_none_for_completed_and_unknown() {
-    let worker_url = start_echo_server().await;
-    let dag = serde_json::json!({
-        "nodes": [ { "id": "n1", "capability": "work", "depends_on": [] } ]
-    });
-    let planner_url = start_planner_server(dag).await;
-
-    let reg = temp_registry();
-    register_healthy(&reg, "p1", "planner", &planner_url, &["plan"]).await;
-    register_healthy(&reg, "w1", "worker", &worker_url, &["work"]).await;
-
-    let exec = temp_exec();
-    let orch = Orchestrator::new(reg, exec.clone());
-    let wid = uuid::Uuid::new_v4();
-    let outcome = orch
-        .submit_with_id(wid, serde_json::json!({ "input": "x" }))
-        .await;
-    assert!(matches!(outcome, Outcome::Success(_)), "got {outcome:?}");
-
-    // A completed run has no suspended node.
-    assert_eq!(orch.suspended_node(wid).await.unwrap(), None);
-    // An unknown id is not an error — just None.
+    let all = exec.list_executions().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, aether_core::ExecutionStatus::Succeeded);
     assert_eq!(
-        orch.suspended_node(uuid::Uuid::new_v4()).await.unwrap(),
-        None
+        exec.list_attempts(&all[0].workflow_id).await.unwrap().len(),
+        2
     );
+}
+
+#[tokio::test]
+async fn a2a_cyclic_plan_fails_before_any_worker_runs() {
+    let dag = json!({"nodes":[
+        {"id":"a","capability":"work","depends_on":["b"]},
+        {"id":"b","capability":"work","depends_on":["a"]}
+    ]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = agent("worker", vec!["work"], move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"w","role":"ROLE_AGENT","parts":[{"text":"never"}]}})
+    })
+    .await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let outcome = Orchestrator::new(registry, exec).submit(json!(null)).await;
+    assert!(matches!(outcome, Outcome::Failed { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a2a_named_fan_in_preserves_upstream_node_ids() {
+    let dag = json!({"nodes":[
+        {"id":"left","capability":"left","depends_on":[]},
+        {"id":"right","capability":"right","depends_on":[]},
+        {"id":"merge","capability":"merge","depends_on":["left","right"]}
+    ]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let branch = |result: &'static str| move |_| json!({"message":{"messageId":result,"role":"ROLE_AGENT","parts":[{"data":{"value":result}}]}});
+    let left = agent("left", vec!["left"], branch("L")).await;
+    let right = agent("right", vec!["right"], branch("R")).await;
+    let merge = agent("merge", vec!["merge"], |request| {
+        let input = &request["params"]["message"]["parts"][1]["data"];
+        assert_eq!(input["left"]["value"], "L");
+        assert_eq!(input["right"]["value"], "R");
+        json!({"message":{"messageId":"m","role":"ROLE_AGENT","parts":[{"text":"merged"}]}})
+    })
+    .await;
+    let (registry, exec) = stores();
+    for fixture in [&planner, &left, &right, &merge] {
+        register(&registry, fixture).await;
+    }
+    let outcome = Orchestrator::new(registry, exec)
+        .submit(json!({"initial":1}))
+        .await;
+    assert!(
+        matches!(outcome, Outcome::Success(ref v) if v["merge"] == "merged"),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a2a_planner_input_required_is_saved_as_a_local_gate() {
+    let planner = agent("planner", vec!["plan"], |request| {
+        if request["method"] == "SendMessage" {
+            json!({"task":{"id":"planner-task","contextId":"planner-context","status":{"state":"TASK_STATE_SUBMITTED"}}})
+        } else {
+            json!({"id":"planner-task","contextId":"planner-context","status":{
+                "state":"TASK_STATE_INPUT_REQUIRED",
+                "message":{"messageId":"planner-prompt","role":"ROLE_AGENT","parts":[
+                    {"text":"Choose a plan"},
+                    {"data":{"type":"approval.request","version":1,"requestId":"planner-request","kind":"clarification","prompt":"Choose a plan","options":[{"id":"continue","label":"Continue"}]}}
+                ]}
+            }})
+        }
+    }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    let orchestrator = Orchestrator::new(registry, exec.clone());
+    let workflow_id = uuid::Uuid::new_v4();
+    orchestrator
+        .accept_goal(workflow_id, json!({"goal":"needs clarification"}))
+        .await
+        .unwrap();
+    let outcome = orchestrator.drive_accepted(workflow_id).await;
+    assert!(matches!(outcome, Outcome::Suspended { workflow_id: id } if id == workflow_id));
+    let gates = orchestrator.pending_requests(workflow_id).await.unwrap();
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0].request.prompt, "Choose a plan");
+    assert_eq!(gates[0].request.options[0].id, "continue");
+    assert_eq!(
+        exec.load_execution(&workflow_id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .status,
+        aether_core::ExecutionStatus::Suspended
+    );
+}
+
+#[tokio::test]
+async fn a2a_missing_planner_persists_terminal_workflow_failure() {
+    let (registry, exec) = stores();
+    let orchestrator = Orchestrator::new(registry, exec.clone());
+    let workflow_id = uuid::Uuid::new_v4();
+    orchestrator
+        .accept_goal(workflow_id, json!({"goal":"x"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        orchestrator.drive_accepted(workflow_id).await,
+        Outcome::Failed { .. }
+    ));
+    let record = exec
+        .load_execution(&workflow_id.to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(record.status, aether_core::ExecutionStatus::Failed);
+    assert!(record.error.is_some());
+}
+
+#[tokio::test]
+async fn a2a_decision_resumes_the_saved_task_and_commits_its_output() {
+    let dag = json!({"nodes":[{"id":"gate","capability":"gate","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let sends = Arc::new(AtomicUsize::new(0));
+    let send_count = sends.clone();
+    let worker = agent("gate", vec!["gate"], move |request| {
+        if request["method"] == "SendMessage" {
+            let n = send_count.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                json!({"task":{"id":"worker-task","contextId":"ctx","status":{"state":"TASK_STATE_SUBMITTED"}}})
+            } else {
+                assert_eq!(request["params"]["message"]["taskId"], "worker-task");
+                assert_eq!(request["params"]["message"]["contextId"], "ctx");
+                assert_eq!(request["params"]["message"]["parts"][0]["data"]["requestId"], "req-1");
+                json!({"task":{"id":"worker-task","contextId":"ctx","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"parts":[{"data":{"answer":42}}]}]}})
+            }
+        } else {
+            json!({"id":"worker-task","contextId":"ctx","status":{"state":"TASK_STATE_INPUT_REQUIRED","message":{"messageId":"gate-prompt","role":"ROLE_AGENT","parts":[{"data":{"type":"approval.request","version":1,"requestId":"req-1","kind":"tool_approval","prompt":"Proceed?","options":[{"id":"allow_once","label":"Allow once"}]}}]}}})
+        }
+    }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let orchestrator = Orchestrator::new(registry, exec.clone());
+    let workflow_id = uuid::Uuid::new_v4();
+    let first = orchestrator
+        .submit_with_id(workflow_id, json!({"goal":"x"}))
+        .await;
+    assert!(matches!(first, Outcome::Suspended { .. }));
+    let gate = orchestrator
+        .pending_requests(workflow_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let result = orchestrator
+        .resume_execution(
+            workflow_id,
+            "gate",
+            gate.request.key,
+            aether_core::GateDecisionInput::Option {
+                option_id: "allow_once".into(),
+                value: None,
+                reason: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Outcome::Success(ref value) if value["gate"]["answer"] == 42),
+        "{result:?}"
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
+    let attempts = exec.list_attempts(&workflow_id.to_string()).await.unwrap();
+    assert_eq!(
+        attempts
+            .iter()
+            .filter(|a| matches!(&a.owner.scope, aether_core::AttemptScope::Node { node_id } if node_id == "gate"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a2a_programmatic_conditions_route_from_committed_local_output() {
+    let router = agent("router", vec!["router"], |_| json!({"message":{"messageId":"r","role":"ROLE_AGENT","parts":[{"data":{"route":"yes"}}]}})).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hit = hits.clone();
+    let yes = agent("yes", vec!["yes"], move |_| {
+        hit.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"y","role":"ROLE_AGENT","parts":[{"text":"selected"}]}})
+    })
+    .await;
+    let misses = Arc::new(AtomicUsize::new(0));
+    let miss = misses.clone();
+    let no = agent("no", vec!["no"], move |_| {
+        miss.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"n","role":"ROLE_AGENT","parts":[{"text":"wrong"}]}})
+    })
+    .await;
+    let (registry, exec) = stores();
+    register(&registry, &router).await;
+    register(&registry, &yes).await;
+    register(&registry, &no).await;
+    let dag = aether_core::DagSpec::parse(&json!({"nodes":[
+        {"id":"router","capability":"router","depends_on":[]},
+        {"id":"yes","capability":"yes","depends_on":["router"]},
+        {"id":"no","capability":"no","depends_on":["router"]}
+    ]}))
+    .unwrap();
+    let workflow = aether_core::ProgrammaticWorkflow::new(dag)
+        .conditional("router", "yes", |output| output["route"] == "yes")
+        .conditional("router", "no", |output| output["route"] == "no");
+    let result = Orchestrator::new(registry, exec.clone())
+        .submit_programmatic(uuid::Uuid::new_v4(), workflow, json!(null))
+        .await;
+    assert!(
+        matches!(result, Outcome::Success(ref value) if value["yes"] == "selected"),
+        "{result:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(misses.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a2a_confirmed_remote_failure_retries_with_a_new_attempt_message_id() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_ids = ids.clone();
+    let worker = agent("worker", vec!["work"], move |request| {
+        seen_ids.lock().unwrap().push(request["params"]["message"]["messageId"].as_str().unwrap().to_owned());
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            json!({"task":{"id":"failed-task","contextId":"ctx","status":{"state":"TASK_STATE_FAILED"}}})
+        } else {
+            json!({"message":{"messageId":"success","role":"ROLE_AGENT","parts":[{"text":"retried"}]}})
+        }
+    }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let orchestrator = Orchestrator::new(registry, exec.clone()).with_node_policy(
+        "work",
+        aether_core::NodeExecutionPolicy {
+            retries: 1,
+            fallback_agent: None,
+        },
+    );
+    let workflow_id = uuid::Uuid::new_v4();
+    let outcome = orchestrator.submit_with_id(workflow_id, json!(null)).await;
+    assert!(
+        matches!(outcome, Outcome::Success(ref result) if result["work"] == "retried"),
+        "{outcome:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let saved_ids = ids.lock().unwrap();
+    assert_eq!(saved_ids.len(), 2);
+    assert_ne!(saved_ids[0], saved_ids[1]);
+    assert_eq!(
+        exec.list_attempts(&workflow_id.to_string())
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn a2a_protocol_uncertainty_stays_visible_and_is_not_retried() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = agent("worker", vec!["work"], move |_| { count.fetch_add(1, Ordering::SeqCst); json!({"task":{"id":"ambiguous","contextId":"ctx","status":{"state":"TASK_STATE_UNRECOGNIZED"}}}) }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let orchestrator = Orchestrator::new(registry, exec.clone()).with_node_policy(
+        "work",
+        aether_core::NodeExecutionPolicy {
+            retries: 2,
+            fallback_agent: None,
+        },
+    );
+    let workflow_id = uuid::Uuid::new_v4();
+    assert!(matches!(
+        orchestrator.submit_with_id(workflow_id, json!(null)).await,
+        Outcome::Failed { .. }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let attempts = exec.list_attempts(&workflow_id.to_string()).await.unwrap();
+    assert_eq!(
+        attempts.last().unwrap().delivery_state,
+        aether_core::DeliveryState::DeliveryUnknown
+    );
+}
+
+#[tokio::test]
+async fn a2a_confirmed_failure_uses_configured_fallback_agent() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let primary_count = primary_calls.clone();
+    let primary = agent("primary", vec!["work"], move |_| {
+        primary_count.fetch_add(1, Ordering::SeqCst);
+        json!({"task":{"id":"failed","contextId":"ctx","status":{"state":"TASK_STATE_FAILED"}}})
+    })
+    .await;
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_count = fallback_calls.clone();
+    let fallback = agent("fallback", vec!["backup"], move |_| {
+        fallback_count.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"ok","role":"ROLE_AGENT","parts":[{"text":"backup-result"}]}})
+    })
+    .await;
+    let (registry, _) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &primary).await;
+    register(&registry, &fallback).await;
+    let orchestrator = Orchestrator::new(registry, stores().1).with_node_policy(
+        "work",
+        aether_core::NodeExecutionPolicy {
+            retries: 0,
+            fallback_agent: Some("fallback".into()),
+        },
+    );
+    let outcome = orchestrator.submit(json!(null)).await;
+    assert!(
+        matches!(outcome, Outcome::Success(ref value) if value["work"] == "backup-result"),
+        "{outcome:?}"
+    );
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a2a_recovery_reconciles_planner_task_at_its_saved_endpoint() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let polls = Arc::new(AtomicUsize::new(0));
+    let poll_count = polls.clone();
+    let planner = agent("planner", vec!["plan"], move |request| {
+        if request["method"] == "SendMessage" {
+            json!({"task":{"id":"saved-planner-task","contextId":"saved-context","status":{"state":"TASK_STATE_SUBMITTED"}}})
+        } else if poll_count.fetch_add(1, Ordering::SeqCst) == 0 {
+            json!({"id":"saved-planner-task","contextId":"saved-context","status":{"state":"TASK_STATE_INPUT_REQUIRED","message":{"messageId":"planner-question","role":"ROLE_AGENT","parts":[{"text":"waiting"}]}}})
+        } else {
+            json!({"id":"saved-planner-task","contextId":"saved-context","status":{"state":"TASK_STATE_COMPLETED"},"artifacts":[{"parts":[{"data":dag}]}]})
+        }
+    }).await;
+    let worker = agent(
+        "worker",
+        vec!["work"],
+        |_| json!({"message":{"messageId":"w","role":"ROLE_AGENT","parts":[{"text":"done"}]}}),
+    )
+    .await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let id = uuid::Uuid::new_v4();
+    let first = Orchestrator::new(registry.clone(), exec.clone())
+        .submit_with_id(id, json!({"goal":"x"}))
+        .await;
+    assert!(matches!(first, Outcome::Suspended { .. }));
+    let restarted = Orchestrator::new(registry, exec.clone());
+    let recovered = restarted.recover(id).await;
+    assert!(
+        matches!(recovered, Outcome::Success(ref output) if output["work"] == "done"),
+        "{recovered:?}"
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert!(restarted.pending_requests(id).await.unwrap().is_empty());
 }

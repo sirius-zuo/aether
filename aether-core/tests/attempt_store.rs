@@ -80,6 +80,33 @@ async fn temp_store() -> ExecutionStore {
 }
 
 #[tokio::test]
+async fn a2a_list_executions_includes_unfinished_planning_records() {
+    let store = temp_store().await;
+    store
+        .create_planning_execution("wf-visible", r#"{"goal":"x"}"#)
+        .await
+        .unwrap();
+    store
+        .create_planning_execution("wf-terminal", r#"{"goal":"y"}"#)
+        .await
+        .unwrap();
+    store
+        .finish_execution("wf-terminal", ExecutionStatus::Succeeded, Some("{}"), None)
+        .await
+        .unwrap();
+    let records = store.list_executions().await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(records
+        .iter()
+        .any(|record| record.workflow_id == "wf-visible"
+            && record.status == ExecutionStatus::Planning));
+    assert!(records
+        .iter()
+        .any(|record| record.workflow_id == "wf-terminal"
+            && record.status == ExecutionStatus::Succeeded));
+}
+
+#[tokio::test]
 async fn planner_attempt_requires_and_reopens_its_durable_workflow_snapshot() {
     let file = NamedTempFile::new().unwrap();
     let path = file.path().to_str().unwrap().to_owned();
@@ -239,6 +266,35 @@ fn decision(id: &str) -> GateDecision {
         },
         outbound: outbound(id, Some("remote-task"), Some("remote-context")),
     }
+}
+
+#[tokio::test]
+async fn a2a_new_remote_gate_closes_the_previous_open_gate_for_that_attempt() {
+    let store = temp_store().await;
+    let attempt_id = running_attempt(&store, "wf-gates", "driver-a").await;
+    store
+        .mark_potentially_sent(&attempt_id, "driver-a")
+        .await
+        .unwrap();
+    store
+        .bind_remote(&attempt_id, "driver-a", "task", "context")
+        .await
+        .unwrap();
+    let first = gate(&attempt_id, "first-request", None);
+    let first_key = first.key.clone();
+    store.park(&attempt_id, "driver-a", first).await.unwrap();
+    let next = gate(&attempt_id, "second-request", None);
+    store.park(&attempt_id, "driver-a", next).await.unwrap();
+    let pending = store.list_pending_gates("wf-gates").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].request.key.identity,
+        GateIdentity::RequestId("second-request".into())
+    );
+    assert_eq!(
+        store.load_gate(&first_key).await.unwrap().unwrap().state,
+        aether_core::GateState::Expired
+    );
 }
 
 #[tokio::test]

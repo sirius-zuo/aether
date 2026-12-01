@@ -42,6 +42,7 @@ pub enum NodeStatus {
     Pending,
     Running,
     Done,
+    Skipped,
     Suspended,
     Failed,
 }
@@ -52,6 +53,7 @@ impl NodeStatus {
             Self::Pending => "pending",
             Self::Running => "running",
             Self::Done => "done",
+            Self::Skipped => "skipped",
             Self::Suspended => "suspended",
             Self::Failed => "failed",
         }
@@ -60,6 +62,7 @@ impl NodeStatus {
         match s {
             "running" => Self::Running,
             "done" => Self::Done,
+            "skipped" => Self::Skipped,
             "suspended" => Self::Suspended,
             "failed" => Self::Failed,
             _ => Self::Pending,
@@ -580,7 +583,7 @@ impl ExecutionStore {
             let changed = tx
                 .execute(
                     "UPDATE executions SET status='running',workflow_spec=?2,updated_at=?3
-                     WHERE workflow_id=?1 AND status='planning' AND workflow_spec IS NULL",
+                     WHERE workflow_id=?1 AND status IN ('planning','suspended') AND workflow_spec IS NULL",
                     params![workflow_id, spec, now],
                 )
                 .map_err(|e| e.to_string())?;
@@ -963,6 +966,10 @@ impl ExecutionStore {
             lease_is_held(&tx, &workflow_id, &driver_id, &now)?;
             if state == "terminal" {
                 if prior_diagnostic.as_deref() == Some(diagnostic.as_str()) {
+                    if let Some(node_id) = &node_id {
+                        tx.execute("UPDATE execution_nodes SET status='failed',updated_at=?3 WHERE workflow_id=?1 AND node_id=?2", params![workflow_id,node_id,now]).map_err(|e| e.to_string())?;
+                    }
+                    tx.execute("UPDATE executions SET status='failed',error=?2,updated_at=?3 WHERE workflow_id=?1", params![workflow_id,diagnostic,now]).map_err(|e| e.to_string())?;
                     tx.commit().map_err(|e| e.to_string())?;
                     return Ok(());
                 }
@@ -1061,11 +1068,12 @@ impl ExecutionStore {
                 tx.commit().map_err(|e| e.to_string())?;
                 return Ok(record);
             }
+            tx.execute("UPDATE execution_gates SET state='expired',updated_at=?2 WHERE attempt_id=?1 AND state='open' AND gate_key<>?3", params![attempt_id,now,gate_key]).map_err(|e| e.to_string())?;
             tx.execute("UPDATE execution_attempts SET last_remote_state='input_required',updated_at=?2 WHERE attempt_id=?1", params![attempt_id,now]).map_err(|e| e.to_string())?;
             if let Some(node_id) = tx.query_row("SELECT node_id FROM execution_attempts WHERE attempt_id=?1", params![attempt_id], |row| row.get::<_,Option<String>>(0)).map_err(|e| e.to_string())? {
                 tx.execute("UPDATE execution_nodes SET status='suspended',updated_at=?3 WHERE workflow_id=?1 AND node_id=?2", params![workflow_id,node_id,now]).map_err(|e| e.to_string())?;
             }
-            tx.execute("UPDATE executions SET status='suspended',updated_at=?2 WHERE workflow_id=?1 AND status IN ('running','suspended')", params![workflow_id,now]).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE executions SET status='suspended',updated_at=?2 WHERE workflow_id=?1 AND status IN ('planning','running','suspended')", params![workflow_id,now]).map_err(|e| e.to_string())?;
             let record = load_gate_tx(&tx, &key)?.ok_or_else(|| "gate disappeared after insert".to_owned())?;
             tx.commit().map_err(|e| e.to_string())?;
             Ok(record)
@@ -1073,6 +1081,27 @@ impl ExecutionStore {
         .await
         .map_err(store_err)?
         .map_err(store_err)
+    }
+
+    /// Close local prompts when their remote task completes or fails without a
+    /// new decision. This prevents stale dashboard requests from remaining open.
+    pub async fn close_open_gates(
+        &self,
+        attempt_id: &str,
+        driver_id: &str,
+    ) -> Result<(), AetherError> {
+        let conn = Arc::clone(&self.conn);
+        let attempt_id = attempt_id.to_owned();
+        let driver_id = driver_id.to_owned();
+        let now = chrono::Utc::now().to_rfc3339();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            let workflow_id: String = tx.query_row("SELECT workflow_id FROM execution_attempts WHERE attempt_id=?1", params![attempt_id], |row| row.get(0)).map_err(|e| e.to_string())?;
+            lease_is_held(&tx, &workflow_id, &driver_id, &now)?;
+            tx.execute("UPDATE execution_gates SET state='expired',updated_at=?2 WHERE attempt_id=?1 AND state='open'", params![attempt_id,now]).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        }).await.map_err(store_err)?.map_err(store_err)
     }
 
     pub async fn record_decision(
@@ -1514,6 +1543,26 @@ impl ExecutionStore {
         .map_err(store_err)
     }
 
+    /// List every persisted workflow, including terminal records, newest first.
+    /// Dashboard and MCP views use this instead of process-local job caches.
+    pub async fn list_executions(&self) -> Result<Vec<ExecutionRecord>, AetherError> {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stmt = conn.prepare(
+                "SELECT workflow_id,status,workflow_spec,initial_payload,result,error,created_at,updated_at FROM executions ORDER BY created_at DESC,workflow_id DESC",
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |row| Ok(ExecutionRecord {
+                workflow_id: row.get(0)?,
+                status: ExecutionStatus::parse(&row.get::<_, String>(1)?),
+                workflow_spec: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                initial_payload: row.get(3)?, result: row.get(4)?, error: row.get(5)?,
+                created_at: row.get(6)?, updated_at: row.get(7)?,
+            })).map_err(|e| e.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+            Ok::<_, String>(rows)
+        }).await.map_err(store_err)?.map_err(store_err)
+    }
+
     async fn exec_write(
         &self,
         sql: &'static str,
@@ -1563,6 +1612,28 @@ impl ExecutionStore {
             vec![Some(workflow_id.into()), Some(node_id.into()), Some(now)],
         )
         .await
+    }
+
+    /// Mark a programmatic conditional branch skipped under the current driver.
+    pub async fn skip_node(
+        &self,
+        workflow_id: &str,
+        node_id: &str,
+        driver_id: &str,
+    ) -> Result<(), AetherError> {
+        let conn = Arc::clone(&self.conn);
+        let workflow_id = workflow_id.to_owned();
+        let node_id = node_id.to_owned();
+        let driver_id = driver_id.to_owned();
+        let now = chrono::Utc::now().to_rfc3339();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+            lease_is_held(&tx, &workflow_id, &driver_id, &now)?;
+            let changed = tx.execute("UPDATE execution_nodes SET status='skipped',updated_at=?3 WHERE workflow_id=?1 AND node_id=?2 AND status='pending'", params![workflow_id,node_id,now]).map_err(|e| e.to_string())?;
+            if changed != 1 { return Err("conditional skip lost its node state race".into()); }
+            tx.commit().map_err(|e| e.to_string())
+        }).await.map_err(store_err)?.map_err(store_err)
     }
 
     pub async fn complete_node(
