@@ -21,19 +21,23 @@ pub use a2a_client::{
     NodeValue, Part, ResolvedAgent, SendMessageRequest, SendOutcome, Task, TaskState, TaskStatus,
 };
 pub use card_registry::{
-    CardRegistry, DestinationConfig, Registration, RegistryPolicy, RegistryStore as CardRegistryStore,
-    ResolvedInterface,
+    CardRegistry, DestinationConfig, Registration, RegistryPolicy,
+    RegistryStore as CardRegistryStore, ResolvedInterface,
 };
 pub use dag::{DagNode, DagSpec};
 pub use envelope::{payload_text, Envelope, EnvelopeKind};
 pub use error::{AetherError, Outcome};
 pub use execution_store::{
-    ExecutionNodeRecord, ExecutionRecord, ExecutionStatus, ExecutionStore, NodeStatus,
+    AttemptOwner, AttemptScope, DeliveryState, ExecutionAttempt, ExecutionNodeRecord,
+    ExecutionRecord, ExecutionStatus, ExecutionStore, NodeStatus,
 };
 pub use instance_manager::InstanceManager;
 pub use orchestrator::Orchestrator;
 pub use registry::AgentRegistry;
-pub use resume::{ApprovalDecision, ResumeRequest, SuspendPayload};
+pub use resume::{
+    ApprovalDecision, GateDecision, GateIdentity, GateKey, GateOption, GateRecord, GateRequest,
+    GateState, LocalDecision, OutboxState, ResumeRequest, SuspendPayload,
+};
 pub use supervisor::{Supervisor, SupervisorEvent};
 pub use transport::{AgentFactory, Transport};
 pub use transport::{HttpAgentFactory, HttpTransport};

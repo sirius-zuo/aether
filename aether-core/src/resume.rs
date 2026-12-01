@@ -1,6 +1,93 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Identity of one remote request that needs local human input. Typed requests
+/// use their protocol request ID; ordinary text prompts use the remote status
+/// message ID, falling back to a durable local generation when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum GateIdentity {
+    RequestId(String),
+    StatusMessageId(String),
+    Generation(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GateKey {
+    pub attempt_id: String,
+    pub identity: GateIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// Local, durable representation of a remote input-required request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateRequest {
+    pub key: GateKey,
+    pub kind: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    #[serde(default)]
+    pub options: Vec<GateOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateState {
+    Open,
+    Decided,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxState {
+    Pending,
+    PossiblySent,
+    DeliveryUnknown,
+    Accepted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LocalDecision {
+    Text {
+        text: String,
+    },
+    Option {
+        option_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+/// A decision and its already-serialized follow-up message are stored as one
+/// outbox entry so recovery reuses the same message ID and body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateDecision {
+    pub decision: LocalDecision,
+    pub outbound: crate::a2a_client::SendMessageRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateRecord {
+    pub request: GateRequest,
+    pub state: GateState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<GateDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_state: Option<OutboxState>,
+}
+
 /// Payload carried in an `EnvelopeKind::Suspended` response (agent -> aether).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuspendPayload {
@@ -61,7 +148,10 @@ mod tests {
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(json["gate_deadline"], "2030-01-01T00:00:00+00:00");
         let back: SuspendPayload = serde_json::from_value(json).unwrap();
-        assert_eq!(back.gate_deadline.as_deref(), Some("2030-01-01T00:00:00+00:00"));
+        assert_eq!(
+            back.gate_deadline.as_deref(),
+            Some("2030-01-01T00:00:00+00:00")
+        );
 
         // Absent field deserializes to None AND is omitted on serialize (keeps
         // the golden fixture round-trip green).
@@ -69,7 +159,10 @@ mod tests {
             serde_json::from_str(r#"{"session_id":"s","approval_id":"a","kind":"k","prompt":"p"}"#)
                 .unwrap();
         assert_eq!(none.gate_deadline, None);
-        assert!(serde_json::to_string(&none).unwrap().find("gate_deadline").is_none());
+        assert!(serde_json::to_string(&none)
+            .unwrap()
+            .find("gate_deadline")
+            .is_none());
     }
 
     #[test]
