@@ -38,6 +38,87 @@ pub struct GateRequest {
     pub deadline: Option<String>,
 }
 
+/// User-facing decision input. The caller identifies the gate separately and
+/// cannot provide a remote task, endpoint, or wire message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GateDecisionInput {
+    Text {
+        text: String,
+    },
+    Option {
+        option_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl GateRequest {
+    pub fn validate_input(&self, input: &GateDecisionInput) -> Result<LocalDecision, String> {
+        match input {
+            GateDecisionInput::Text { text } if !text.trim().is_empty() => {
+                Ok(LocalDecision::Text { text: text.clone() })
+            }
+            GateDecisionInput::Text { .. } => Err("text decision cannot be empty".into()),
+            GateDecisionInput::Option {
+                option_id,
+                value,
+                reason,
+            } => {
+                if !self.options.iter().any(|option| option.id == *option_id) {
+                    return Err(format!(
+                        "option '{option_id}' is not offered by the current gate"
+                    ));
+                }
+                Ok(LocalDecision::Option {
+                    option_id: option_id.clone(),
+                    value: value.clone(),
+                    reason: reason.clone(),
+                })
+            }
+        }
+    }
+
+    pub fn build_decision(
+        &self,
+        input: &GateDecisionInput,
+        task_id: &str,
+        context_id: &str,
+    ) -> Result<GateDecision, String> {
+        let decision = self.validate_input(input)?;
+        let part = match &decision {
+            LocalDecision::Text { text } => crate::a2a_client::Part::text(text.clone()),
+            LocalDecision::Option {
+                option_id,
+                value,
+                reason,
+            } => {
+                let GateIdentity::RequestId(request_id) = &self.key.identity else {
+                    return Err("typed gate has no request ID".into());
+                };
+                let mut data = serde_json::json!({
+                    "type": "approval.response", "version": 1,
+                    "requestId": request_id, "optionId": option_id,
+                });
+                if let Some(value) = value {
+                    data["value"] = value.clone();
+                }
+                if let Some(reason) = reason {
+                    data["reason"] = Value::String(reason.clone());
+                }
+                crate::a2a_client::Part::data(data)
+            }
+        };
+        let mut message = crate::a2a_client::Message::user(vec![part]);
+        message.message_id = uuid::Uuid::new_v4().to_string();
+        let outbound =
+            crate::a2a_client::SendMessageRequest::follow_up(message, task_id, context_id);
+        Ok(GateDecision { decision, outbound })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateState {
@@ -207,5 +288,70 @@ mod tests {
         assert_fixture_roundtrip::<ResumeRequest>(include_str!(
             "../tests/fixtures/resume_request_modified.json"
         ));
+    }
+
+    #[test]
+    fn a2a_decision_input_rejects_an_option_not_offered_by_current_gate() {
+        let gate = GateRequest {
+            key: GateKey {
+                attempt_id: "a".into(),
+                identity: GateIdentity::RequestId("r".into()),
+            },
+            kind: "approval".into(),
+            prompt: "Proceed?".into(),
+            details: None,
+            options: vec![GateOption {
+                id: "allow_once".into(),
+                label: "Allow".into(),
+            }],
+            deadline: None,
+        };
+        assert!(gate
+            .validate_input(&GateDecisionInput::Option {
+                option_id: "reject".into(),
+                value: None,
+                reason: None,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn a2a_option_decision_builds_request_scoped_data_part() {
+        let gate = GateRequest {
+            key: GateKey {
+                attempt_id: "a".into(),
+                identity: GateIdentity::RequestId("r17".into()),
+            },
+            kind: "tool_approval".into(),
+            prompt: "Proceed?".into(),
+            details: None,
+            options: vec![GateOption {
+                id: "allow_once".into(),
+                label: "Allow".into(),
+            }],
+            deadline: None,
+        };
+        let decision = gate
+            .build_decision(
+                &GateDecisionInput::Option {
+                    option_id: "allow_once".into(),
+                    value: None,
+                    reason: None,
+                },
+                "task-1",
+                "context-1",
+            )
+            .unwrap();
+        assert_eq!(decision.outbound.message.task_id.as_deref(), Some("task-1"));
+        assert_eq!(
+            decision.outbound.message.context_id.as_deref(),
+            Some("context-1")
+        );
+        assert_eq!(
+            decision.outbound.message.parts[0].data.as_ref().unwrap(),
+            &serde_json::json!({
+                "type": "approval.response", "version": 1, "requestId": "r17", "optionId": "allow_once"
+            })
+        );
     }
 }

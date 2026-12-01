@@ -35,8 +35,8 @@ pub use instance_manager::InstanceManager;
 pub use orchestrator::Orchestrator;
 pub use registry::AgentRegistry;
 pub use resume::{
-    ApprovalDecision, GateDecision, GateIdentity, GateKey, GateOption, GateRecord, GateRequest,
-    GateState, LocalDecision, OutboxState, ResumeRequest, SuspendPayload,
+    ApprovalDecision, GateDecision, GateDecisionInput, GateIdentity, GateKey, GateOption,
+    GateRecord, GateRequest, GateState, LocalDecision, OutboxState, ResumeRequest, SuspendPayload,
 };
 pub use supervisor::{Supervisor, SupervisorEvent};
 pub use transport::{AgentFactory, Transport};
