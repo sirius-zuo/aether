@@ -1,3 +1,4 @@
+pub mod a2a_client;
 pub mod dag;
 pub mod envelope;
 pub mod error;
@@ -14,6 +15,10 @@ pub mod transport;
 pub mod types;
 pub mod workflow;
 
+pub use a2a_client::{
+    A2aClient, A2aError, AgentCard, AgentInterface, AgentSkill, Artifact, Message, NodeOutput,
+    NodeValue, Part, ResolvedAgent, SendMessageRequest, SendOutcome, Task, TaskState, TaskStatus,
+};
 pub use dag::{DagNode, DagSpec};
 pub use envelope::{payload_text, Envelope, EnvelopeKind};
 pub use error::{AetherError, Outcome};
