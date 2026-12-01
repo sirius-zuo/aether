@@ -66,13 +66,7 @@ impl RegistryStore {
                 status            TEXT NOT NULL DEFAULT 'unknown'
             );
             CREATE INDEX IF NOT EXISTS idx_agents_name ON agents(name);
-            CREATE TABLE IF NOT EXISTS events (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                instance_id   TEXT NOT NULL REFERENCES agents(instance_id) ON DELETE CASCADE,
-                event_type    TEXT NOT NULL,
-                payload       TEXT NOT NULL,
-                received_at   TEXT NOT NULL
-            );",
+            ",
         )
         .map_err(|e| AetherError::RegistryError {
             message: e.to_string(),
@@ -202,28 +196,6 @@ impl RegistryStore {
             ).map_err(|e| e.to_string())?;
             Self::collect_entries(&mut stmt, params![n])
         }).await.map_err(|e| AetherError::RegistryError { message: e.to_string() })?.map_err(|e| AetherError::RegistryError { message: e })
-    }
-
-    pub async fn add_event(
-        &self,
-        instance_id: &str,
-        event_type: &str,
-        payload: &str,
-    ) -> Result<(), AetherError> {
-        let conn = Arc::clone(&self.conn);
-        let id = instance_id.to_string();
-        let et = event_type.to_string();
-        let pl = payload.to_string();
-        let now = chrono::Utc::now().to_rfc3339();
-        tokio::task::spawn_blocking(move || {
-            conn.lock().unwrap_or_else(|e| e.into_inner())
-                .execute(
-                    "INSERT INTO events (instance_id, event_type, payload, received_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![id, et, pl, now],
-                )
-                .map_err(|e| e.to_string())
-        }).await.map_err(|e| AetherError::RegistryError { message: e.to_string() })?.map_err(|e| AetherError::RegistryError { message: e })?;
-        Ok(())
     }
 
     fn collect_entries(
@@ -407,12 +379,19 @@ mod tests {
         let store = RegistryStore::open_temp();
         let url = "http://127.0.0.1:9500";
         let mk = |iid: &str| RegistrationEntry {
-            instance_id: iid.into(), name: "a".into(), http_url: url.into(),
-            capabilities: vec![], metadata: HashMap::new(),
+            instance_id: iid.into(),
+            name: "a".into(),
+            http_url: url.into(),
+            capabilities: vec![],
+            metadata: HashMap::new(),
             registered_at: "2026-05-21T00:00:00Z".into(),
-            last_health_check: None, status: RegistryStatus::Unknown,
+            last_health_check: None,
+            status: RegistryStatus::Unknown,
         };
         assert_eq!(store.register(mk("old-id")).await.unwrap(), None);
-        assert_eq!(store.register(mk("new-id")).await.unwrap(), Some("old-id".to_string()));
+        assert_eq!(
+            store.register(mk("new-id")).await.unwrap(),
+            Some("old-id".to_string())
+        );
     }
 }
