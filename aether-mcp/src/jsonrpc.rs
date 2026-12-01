@@ -157,7 +157,10 @@ async fn handle_tool_call(engine: &McpEngine, id: Option<Value>, params: Value) 
                 Some(g) => g.clone(),
                 None => return JsonRpcResponse::error(id, -32602, "missing 'goal' argument"),
             };
-            let workflow_id = engine.submit_goal(goal);
+            let workflow_id = match engine.submit_goal(goal).await {
+                Ok(id) => id,
+                Err(error) => return JsonRpcResponse::error(id, -32000, error.to_string()),
+            };
             JsonRpcResponse::result(
                 id,
                 tool_content(json!({ "workflow_id": workflow_id.to_string() })),
@@ -172,11 +175,14 @@ async fn handle_tool_call(engine: &McpEngine, id: Option<Value>, params: Value) 
                 Ok(u) => u,
                 Err(_) => return JsonRpcResponse::error(id, -32602, "invalid 'workflow_id'"),
             };
-            match engine.get_result(parsed) {
-                Some(state) => {
+            match engine.get_result(parsed).await {
+                Ok(Some(state)) => {
                     JsonRpcResponse::result(id, tool_content(serde_json::to_value(state).unwrap()))
                 }
-                None => JsonRpcResponse::error(id, -32001, format!("unknown workflow_id: {raw}")),
+                Ok(None) => {
+                    JsonRpcResponse::error(id, -32001, format!("unknown workflow_id: {raw}"))
+                }
+                Err(error) => JsonRpcResponse::error(id, -32000, error.to_string()),
             }
         }
         "list_capabilities" => match engine.list_capabilities().await {
@@ -204,7 +210,10 @@ async fn handle_tool_call(engine: &McpEngine, id: Option<Value>, params: Value) 
             Err(e) => JsonRpcResponse::error(id, -32000, e.to_string()),
         },
         "recover_workflow" => {
-            let raw = args.get("workflow_id").and_then(Value::as_str).unwrap_or_default();
+            let raw = args
+                .get("workflow_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let parsed = match uuid::Uuid::parse_str(raw) {
                 Ok(u) => u,
                 Err(_) => return JsonRpcResponse::error(id, -32602, "invalid 'workflow_id'"),
@@ -223,7 +232,7 @@ mod tests {
     use aether_core::orchestrator::Orchestrator;
 
     fn temp_stores() -> (
-        aether_core::registry_store::RegistryStore,
+        aether_core::card_registry::CardRegistry,
         aether_core::ExecutionStore,
     ) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,10 +240,13 @@ mod tests {
         let n = C.fetch_add(1, Ordering::Relaxed);
         let base =
             std::env::temp_dir().join(format!("aether-mcp-jsonrpc-{}-{n}", std::process::id()));
-        let reg = aether_core::registry_store::RegistryStore::open(
-            base.with_extension("reg.db").to_str().unwrap(),
-        )
-        .unwrap();
+        let reg = aether_core::card_registry::CardRegistry::new(
+            aether_core::card_registry::RegistryStore::open(
+                base.with_extension("reg.db").to_str().unwrap(),
+            )
+            .unwrap(),
+            aether_core::card_registry::RegistryPolicy::default(),
+        );
         let exec =
             aether_core::ExecutionStore::open(base.with_extension("exec.db").to_str().unwrap())
                 .unwrap();
@@ -326,12 +338,16 @@ mod tests {
     #[tokio::test]
     async fn tools_call_expire_gates_returns_expired_list() {
         let req = JsonRpcRequest {
-            jsonrpc: "2.0".into(), id: Some(json!(9)),
+            jsonrpc: "2.0".into(),
+            id: Some(json!(9)),
             method: "tools/call".into(),
             params: json!({ "name": "expire_gates", "arguments": {} }),
         };
         let resp = handle_request(&engine(), req).await.unwrap();
-        let text = resp.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+        let text = resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["expired"], json!([]));
     }
@@ -339,12 +355,16 @@ mod tests {
     #[tokio::test]
     async fn tools_call_list_recoverable_returns_empty_on_fresh_store() {
         let req = JsonRpcRequest {
-            jsonrpc: "2.0".into(), id: Some(json!(10)),
+            jsonrpc: "2.0".into(),
+            id: Some(json!(10)),
             method: "tools/call".into(),
             params: json!({ "name": "list_recoverable", "arguments": {} }),
         };
         let resp = handle_request(&engine(), req).await.unwrap();
-        let text = resp.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+        let text = resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["recoverable"], json!([]));
     }
@@ -352,26 +372,34 @@ mod tests {
     #[tokio::test]
     async fn tools_call_recover_workflow_unknown_id_reports_failure() {
         let req = JsonRpcRequest {
-            jsonrpc: "2.0".into(), id: Some(json!(11)),
+            jsonrpc: "2.0".into(),
+            id: Some(json!(11)),
             method: "tools/call".into(),
             params: json!({ "name": "recover_workflow",
                             "arguments": { "workflow_id": uuid::Uuid::new_v4().to_string() } }),
         };
         let resp = handle_request(&engine(), req).await.unwrap();
-        let text = resp.result.unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+        let text = resp.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(text.contains("Failed") || text.contains("no such execution"));
     }
 
     #[tokio::test]
     async fn get_result_unknown_id_is_an_error_not_success() {
         let req = JsonRpcRequest {
-            jsonrpc: "2.0".into(), id: Some(json!(12)),
+            jsonrpc: "2.0".into(),
+            id: Some(json!(12)),
             method: "tools/call".into(),
             params: json!({ "name": "get_result",
                             "arguments": { "workflow_id": uuid::Uuid::new_v4().to_string() } }),
         };
         let resp = handle_request(&engine(), req).await.unwrap();
-        assert!(resp.result.is_none(), "unknown id must not be a success result");
+        assert!(
+            resp.result.is_none(),
+            "unknown id must not be a success result"
+        );
         assert_eq!(resp.error.unwrap().code, -32001);
     }
 }
