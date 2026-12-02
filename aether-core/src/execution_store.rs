@@ -5,6 +5,15 @@ use crate::AetherError;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+type GateRow = (String, String, Option<String>, String, Option<String>);
+type ExpiredGateRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1204,7 +1213,7 @@ impl ExecutionStore {
         tokio::task::spawn_blocking(move || -> Result<Option<GateRecord>, String> {
             let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
             let (gate_key, _) = gate_key_storage(&key)?;
-            let row: Option<(String,String,Option<String>,String,Option<String>)> = conn.query_row(
+            let row: Option<GateRow> = conn.query_row(
                 "SELECT gate_key,request_json,decision_json,state,outbound_delivery_state FROM execution_gates WHERE gate_key=?1",
                 params![gate_key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
             ).optional().map_err(|e| e.to_string())?;
@@ -1711,6 +1720,35 @@ impl ExecutionStore {
         .await
     }
 
+    pub async fn finish_execution_fenced(
+        &self,
+        workflow_id: &str,
+        driver_id: &str,
+        status: ExecutionStatus,
+        result: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<(), AetherError> {
+        let conn = Arc::clone(&self.conn);
+        let workflow_id = workflow_id.to_owned();
+        let driver_id = driver_id.to_owned();
+        let status = status.as_str().to_owned();
+        let result = result.map(str::to_owned);
+        let error = error.map(str::to_owned);
+        let now = chrono::Utc::now().to_rfc3339();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            lease_is_held(&tx, &workflow_id, &driver_id, &now)?;
+            let changed = tx.execute(
+                "UPDATE executions SET status=?3,result=?4,error=?5,updated_at=?6 WHERE workflow_id=?1 AND claimed_by=?2",
+                params![workflow_id, driver_id, status, result, error, now],
+            ).map_err(|e| e.to_string())?;
+            if changed != 1 { return Err("workflow terminal transition lost its driver fence".into()); }
+            tx.commit().map_err(|e| e.to_string())
+        }).await.map_err(store_err)?.map_err(store_err)
+    }
+
     pub async fn expire_gates(
         &self,
         now_rfc3339: &str,
@@ -1720,26 +1758,50 @@ impl ExecutionStore {
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-            let expired: Vec<(String, String)> = {
+            let expired: Vec<ExpiredGateRow> = {
                 let mut stmt = tx
                     .prepare(
-                        "SELECT workflow_id, node_id FROM execution_nodes
-                         WHERE status='suspended' AND gate_deadline IS NOT NULL AND gate_deadline < ?1",
+                        "SELECT DISTINCT a.workflow_id, COALESCE(a.node_id,'planner'), a.node_id, g.gate_key, a.attempt_id
+                         FROM execution_gates g
+                         JOIN execution_attempts a ON a.attempt_id=g.attempt_id
+                         WHERE g.state='open' AND g.deadline IS NOT NULL AND g.deadline < ?1
+                         UNION
+                         SELECT n.workflow_id,n.node_id,n.node_id,NULL,NULL FROM execution_nodes n
+                         WHERE n.status='suspended' AND n.gate_deadline IS NOT NULL AND n.gate_deadline < ?1
+                           AND NOT EXISTS (SELECT 1 FROM execution_gates g JOIN execution_attempts a ON a.attempt_id=g.attempt_id
+                             WHERE a.workflow_id=n.workflow_id AND a.node_id=n.node_id AND g.state='open'
+                               AND g.deadline IS NOT NULL AND g.deadline < ?1)",
                     )
                     .map_err(|e| e.to_string())?;
-                let rows = stmt.query_map(params![&now], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                let rows = stmt.query_map(params![&now], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, Option<String>>(4)?)))
                     .map_err(|e| e.to_string())?
                     .filter_map(|r| r.ok())
                     .collect();
                 rows
             };
-            for (wid, nid) in &expired {
+            for (wid, _nid, node_id, gate_key, attempt_id) in &expired {
+                if let Some(gate_key) = gate_key {
+                    tx.execute(
+                    "UPDATE execution_gates SET state='expired',updated_at=?2 WHERE gate_key=?1 AND state='open'",
+                    params![gate_key, &now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                if let Some(attempt_id) = attempt_id {
+                    tx.execute(
+                    "UPDATE execution_attempts SET delivery_state='terminal',diagnostic='gate deadline expired',updated_at=?2 WHERE attempt_id=?1",
+                    params![attempt_id, &now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                if let Some(node_id) = node_id {
                 tx.execute(
                     "UPDATE execution_nodes SET status='failed', updated_at=?3
                      WHERE workflow_id=?1 AND node_id=?2",
-                    params![wid, nid, &now],
+                    params![wid, node_id, &now],
                 )
                 .map_err(|e| e.to_string())?;
+                }
                 tx.execute(
                     "UPDATE executions SET status='failed', error='gate deadline expired', updated_at=?2
                      WHERE workflow_id=?1",
@@ -1748,7 +1810,10 @@ impl ExecutionStore {
                 .map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())?;
-            Ok::<_, String>(expired)
+            Ok::<_, String>(expired
+                .into_iter()
+                .map(|(wid, nid, _, _, _)| (wid, nid))
+                .collect())
         })
         .await
         .map_err(store_err)?
@@ -1811,19 +1876,21 @@ impl ExecutionStore {
         workflow_id: &str,
         driver: &str,
         lease_expiry_rfc3339: &str,
-    ) -> Result<(), AetherError> {
+    ) -> Result<bool, AetherError> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.exec_write(
-            "UPDATE executions SET lease_expiry=?3, updated_at=?4
+        let changed = self
+            .exec_write_count(
+                "UPDATE executions SET lease_expiry=?3, updated_at=?4
              WHERE workflow_id=?1 AND claimed_by=?2",
-            vec![
-                Some(workflow_id.into()),
-                Some(driver.into()),
-                Some(lease_expiry_rfc3339.into()),
-                Some(now),
-            ],
-        )
-        .await
+                vec![
+                    Some(workflow_id.into()),
+                    Some(driver.into()),
+                    Some(lease_expiry_rfc3339.into()),
+                    Some(now),
+                ],
+            )
+            .await?;
+        Ok(changed == 1)
     }
 
     /// Release `driver`'s claim on `workflow_id`. No-op if `driver` isn't the holder.

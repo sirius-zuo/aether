@@ -1,13 +1,15 @@
 use aether_core::a2a_client::{
-    A2aClient, AgentInterface, Message, Part, SendMessageRequest, SendOutcome,
+    A2aClient, AgentCard, AgentInterface, Message, Part, SendMessageRequest, SendOutcome,
 };
 use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
+type CapturedCalls = Arc<Mutex<Vec<(Value, Option<String>, Option<String>)>>>;
+
 async fn fixture(
-    State(calls): State<Arc<Mutex<Vec<(Value, Option<String>, Option<String>)>>>>,
+    State(calls): State<CapturedCalls>,
     headers: axum::http::HeaderMap,
     Json(request): Json<Value>,
 ) -> Json<Value> {
@@ -59,10 +61,7 @@ async fn card_fixture() -> Json<Value> {
     )
 }
 
-async fn start_fixture() -> (
-    String,
-    Arc<Mutex<Vec<(Value, Option<String>, Option<String>)>>>,
-) {
+async fn start_fixture() -> (String, CapturedCalls) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route("/rpc", post(fixture))
@@ -324,6 +323,33 @@ async fn fetch_card_selects_a_compatible_advertised_interface() {
     assert_eq!(resolved.interface.protocol_binding, "JSONRPC");
     assert_eq!(resolved.interface.url, "http://127.0.0.1:2/rpc");
     assert_eq!(resolved.card.default_output_modes, vec!["application/json"]);
+}
+
+#[test]
+fn agent_card_preserves_a2a_security_requirement_and_validates_bearer_credential() {
+    let wire = json!({
+        "name":"secure-agent",
+        "supportedInterfaces":[],
+        "skills":[],
+        "securitySchemes":{"BearerAuth":{"httpAuthSecurityScheme":{"scheme":"Bearer","bearerFormat":"JWT"}}},
+        "securityRequirements":[{"schemes":{"BearerAuth":{"list":[]}}}]
+    });
+    let card: AgentCard = serde_json::from_value(wire.clone()).unwrap();
+    let serialized = serde_json::to_value(&card).unwrap();
+    assert_eq!(serialized["securitySchemes"], wire["securitySchemes"]);
+    assert_eq!(
+        serialized["securityRequirements"],
+        wire["securityRequirements"]
+    );
+    assert!(card.validate_bearer_credential(true).is_ok());
+    assert!(card.validate_bearer_credential(false).is_err());
+
+    let legacy_only: AgentCard = serde_json::from_value(json!({
+        "name":"legacy-agent",
+        "security":{"BearerAuth":[]}
+    }))
+    .unwrap();
+    assert!(legacy_only.validate_bearer_credential(true).is_err());
 }
 
 #[tokio::test]

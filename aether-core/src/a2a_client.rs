@@ -41,7 +41,56 @@ pub struct AgentCard {
     #[serde(default)]
     pub security_schemes: std::collections::HashMap<String, Value>,
     #[serde(default)]
-    pub security: Vec<std::collections::HashMap<String, Vec<String>>>,
+    pub security_requirements: Vec<Value>,
+}
+
+impl AgentCard {
+    /// Check that the configured credential can satisfy an advertised A2A 1.0
+    /// bearer requirement. The wire fields remain opaque so non-bearer schemes
+    /// round-trip without being misrepresented as OpenAPI objects.
+    pub fn validate_bearer_credential(&self, configured: bool) -> Result<(), String> {
+        let bearer_names: std::collections::HashSet<&str> = self
+            .security_schemes
+            .iter()
+            .filter_map(|(name, scheme)| {
+                let definition = scheme.as_object()?;
+                if definition.len() != 1 || !definition.contains_key("httpAuthSecurityScheme") {
+                    return None;
+                }
+                definition
+                    .get("httpAuthSecurityScheme")
+                    .and_then(|definition| definition.get("scheme"))
+                    .and_then(Value::as_str)
+                    .filter(|value| value.eq_ignore_ascii_case("bearer"))
+                    .map(|_| name.as_str())
+            })
+            .collect();
+        let bearer_requirement = self.security_requirements.iter().any(|requirement| {
+            let Some(schemes) = requirement.get("schemes").and_then(Value::as_object) else {
+                return false;
+            };
+            schemes.len() == 1
+                && schemes
+                    .keys()
+                    .any(|name| bearer_names.contains(name.as_str()))
+        });
+        let has_anonymous_alternative = self.security_requirements.iter().any(|requirement| {
+            requirement
+                .get("schemes")
+                .and_then(Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+        });
+        if configured && !bearer_requirement {
+            return Err("configured bearer credential is not referenced by an advertised A2A security requirement".into());
+        }
+        if !configured && !self.security_requirements.is_empty() && !has_anonymous_alternative {
+            return Err(
+                "agent card requires authentication but no destination credential is configured"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -163,7 +163,13 @@ impl Orchestrator {
                         .unwrap_or("planner failed before remote delivery");
                     let _ = self
                         .execution_store
-                        .finish_execution(&wid, ExecutionStatus::Failed, None, Some(error))
+                        .finish_execution_fenced(
+                            &wid,
+                            &driver,
+                            ExecutionStatus::Failed,
+                            None,
+                            Some(error),
+                        )
                         .await;
                 }
             }
@@ -178,7 +184,7 @@ impl Orchestrator {
             Ok(t) => t,
             Err(e) => return failed("planner", e),
         };
-        if let Err(error) = self.validate_data_modes(&target, true, true).await {
+        if let Err(error) = self.validate_data_modes(&target, None, true, true).await {
             return failed("planner", error);
         }
         let request = request(vec![
@@ -234,6 +240,11 @@ impl Orchestrator {
         else {
             return self.plan_and_run(workflow_id, driver, goal).await;
         };
+        if let Some(dag) = attempt.output.clone() {
+            return self
+                .finish_plan(workflow_id, driver, goal, &attempt.attempt_id, dag)
+                .await;
+        }
         let result = match attempt.delivery_state {
             DeliveryState::Terminal => return failed("planner", attempt.diagnostic.unwrap_or_else(|| "saved planner attempt failed".into())),
             DeliveryState::Accepted if attempt.task_id.is_none() => return failed("planner", format!("planner attempt {} returned a direct result without a task; operator reconciliation is required", attempt.attempt_id)),
@@ -314,7 +325,10 @@ impl Orchestrator {
                     return failed(&node.id, error);
                 }
             };
-            if let Err(error) = self.validate_data_modes(&resolved, true, false).await {
+            if let Err(error) = self
+                .validate_data_modes(&resolved, node.capability.as_deref(), true, false)
+                .await
+            {
                 let _ = self
                     .execution_store
                     .record_terminal_failure(attempt_id, driver, &error, Some("completed"))
@@ -323,12 +337,24 @@ impl Orchestrator {
             }
         }
         let nodes: Vec<String> = dag.nodes.iter().map(|n| n.id.clone()).collect();
-        if let Err(e) = self
+        let saved_attempt = match self.execution_store.load_attempt(attempt_id).await {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => return failed("planner", "planner checkpoint attempt is missing"),
+            Err(error) => return failed("planner", error),
+        };
+        if let Some(saved_output) = &saved_attempt.output {
+            if saved_output != &dag_value {
+                return failed(
+                    "planner",
+                    "saved planner output differs from the recovered DAG",
+                );
+            }
+        } else if let Err(error) = self
             .execution_store
             .commit_output(attempt_id, driver, dag_value)
             .await
         {
-            return failed("planner", e);
+            return failed("planner", error);
         }
         if let Err(e) = self
             .execution_store
@@ -368,7 +394,7 @@ impl Orchestrator {
                     .registry
                     .resolve(node.agent.as_deref(), node.capability.as_deref())
                     .await?;
-                self.validate_data_modes(&target, true, false)
+                self.validate_data_modes(&target, node.capability.as_deref(), true, false)
                     .await
                     .map_err(|message| AetherError::WorkflowError { message })?;
             }
@@ -456,19 +482,15 @@ impl Orchestrator {
                 .collect();
             let had_eligible = !eligible.is_empty();
             for node in &eligible {
-                if node.depends_on.iter().any(|dep| skipped.contains(dep)) {
-                    if let Err(error) = self.execution_store.skip_node(&wid, &node.id, driver).await
-                    {
-                        return failed(&node.id, error);
-                    }
-                } else if !node.depends_on.is_empty()
-                    && programmatic.is_some_and(|workflow| {
-                        !node
-                            .depends_on
-                            .iter()
-                            .any(|dep| workflow.edge_enabled(dep, &node.id, &outputs[dep]))
-                    })
-                {
+                let should_skip = node.depends_on.iter().any(|dep| skipped.contains(dep))
+                    || (!node.depends_on.is_empty()
+                        && programmatic.is_some_and(|workflow| {
+                            !node
+                                .depends_on
+                                .iter()
+                                .any(|dep| workflow.edge_enabled(dep, &node.id, &outputs[dep]))
+                        }));
+                if should_skip {
                     if let Err(error) = self.execution_store.skip_node(&wid, &node.id, driver).await
                     {
                         return failed(&node.id, error);
@@ -493,7 +515,13 @@ impl Orchestrator {
                 if !suspended.is_empty() {
                     let _ = self
                         .execution_store
-                        .finish_execution(&wid, ExecutionStatus::Suspended, None, None)
+                        .finish_execution_fenced(
+                            &wid,
+                            driver,
+                            ExecutionStatus::Suspended,
+                            None,
+                            None,
+                        )
                         .await;
                     return Outcome::Suspended { workflow_id };
                 }
@@ -561,8 +589,9 @@ impl Orchestrator {
             if let Some((node, error)) = dispatch_error {
                 let _ = self
                     .execution_store
-                    .finish_execution(
+                    .finish_execution_fenced(
                         &wid,
+                        driver,
                         ExecutionStatus::Failed,
                         None,
                         Some(&error.to_string()),
@@ -570,12 +599,10 @@ impl Orchestrator {
                     .await;
                 return failed(&node, error);
             }
+            // A parked node only blocks its own dependency chain. Recompute the
+            // ready set before suspending so newly-unblocked sibling branches run.
             if parked {
-                let _ = self
-                    .execution_store
-                    .finish_execution(&wid, ExecutionStatus::Suspended, None, None)
-                    .await;
-                return Outcome::Suspended { workflow_id };
+                continue;
             }
         }
         let terminals: HashSet<&str> = dag.terminal_ids().into_iter().collect();
@@ -586,8 +613,9 @@ impl Orchestrator {
         let value = Value::Object(result);
         let _ = self
             .execution_store
-            .finish_execution(
+            .finish_execution_fenced(
                 &wid,
+                driver,
                 ExecutionStatus::Succeeded,
                 Some(&value.to_string()),
                 None,
@@ -771,7 +799,18 @@ impl Orchestrator {
                 self.poll_task(client, target, task, attempt_id, driver)
                     .await
             }
-            Err(A2aError::PreSend(error) | A2aError::Rejected { message: error, .. }) => {
+            Err(A2aError::PreSend(error)) => {
+                let _ = self
+                    .registry
+                    .record_transport_failure(&target.registration_id, &error)
+                    .await;
+                let _ = self
+                    .execution_store
+                    .record_attempt_terminal(attempt_id, driver, &error, Some("pre_send"))
+                    .await;
+                Err(InvocationError::Retryable(error))
+            }
+            Err(A2aError::Rejected { message: error, .. }) => {
                 let _ = self
                     .execution_store
                     .record_attempt_terminal(attempt_id, driver, &error, Some("rejected"))
@@ -861,10 +900,16 @@ impl Orchestrator {
                 _ => {}
             }
             tokio::time::sleep(POLL_INTERVAL).await;
-            task = client
-                .get_task(&target.interface, &task.id, None)
-                .await
-                .map_err(|e| InvocationError::Unknown(e.to_string()))?;
+            task = match client.get_task(&target.interface, &task.id, None).await {
+                Ok(task) => task,
+                Err(error) => {
+                    let _ = self
+                        .registry
+                        .record_transport_failure(&target.registration_id, &error.to_string())
+                        .await;
+                    return Err(InvocationError::Unknown(error.to_string()));
+                }
+            };
             self.execution_store
                 .update_remote_state(attempt_id, driver, &format!("{:?}", task.status.state))
                 .await
@@ -890,6 +935,7 @@ impl Orchestrator {
     async fn validate_data_modes(
         &self,
         target: &ResolvedInterface,
+        selected_skill_id: Option<&str>,
         require_input: bool,
         require_output: bool,
     ) -> Result<(), String> {
@@ -899,10 +945,21 @@ impl Orchestrator {
             .await
             .map_err(|e| e.to_string())?
             .card;
-        let skill = card
-            .skills
-            .iter()
-            .find(|skill| target.skill_ids.iter().any(|id| id == &skill.id));
+        card.validate_bearer_credential(target.credential_ref.is_some())?;
+        let skill = match selected_skill_id {
+            Some(selected) => Some(
+                card.skills
+                    .iter()
+                    .find(|skill| skill.id == selected)
+                    .ok_or_else(|| {
+                        format!("selected skill '{selected}' is absent from the current agent card")
+                    })?,
+            ),
+            None => card
+                .skills
+                .iter()
+                .find(|skill| target.skill_ids.iter().any(|id| id == &skill.id)),
+        };
         let inputs = skill
             .map(|s| &s.input_modes)
             .filter(|m| !m.is_empty())
@@ -932,6 +989,20 @@ impl Orchestrator {
             )
             .await?;
         if ok {
+            let store = self.execution_store.clone();
+            let workflow_id = wid.to_owned();
+            let driver_id = driver.to_owned();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs((LEASE_SECS / 3) as u64)).await;
+                    let expiry =
+                        (chrono::Utc::now() + chrono::Duration::seconds(LEASE_SECS)).to_rfc3339();
+                    match store.renew_lease(&workflow_id, &driver_id, &expiry).await {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+            });
             Ok(())
         } else {
             Err(AetherError::WorkflowError {
@@ -1018,30 +1089,133 @@ impl Orchestrator {
         programmatic: Option<&ProgrammaticWorkflow>,
     ) -> Outcome {
         let wid = workflow_id.to_string();
-        for attempt in match self.execution_store.list_attempts(&wid).await {
+        let outbox = match self.execution_store.list_pending_outbox(&wid).await {
+            Ok(entries) => entries,
+            Err(error) => return failed("", error),
+        };
+        for gate in outbox {
+            let key = gate.request.key;
+            let attempt = match self.execution_store.load_attempt(&key.attempt_id).await {
+                Ok(Some(attempt)) => attempt,
+                Ok(None) => return failed("", "saved decision attempt is missing"),
+                Err(error) => return failed("", error),
+            };
+            match self.deliver_decision(&key, driver, &attempt).await {
+                Ok(InvocationResult::Direct(value) | InvocationResult::Completed(value)) => {
+                    if let Err(error) = self
+                        .execution_store
+                        .commit_output(&attempt.attempt_id, driver, value)
+                        .await
+                    {
+                        return failed("", error);
+                    }
+                }
+                Err(InvocationError::Parked) => {}
+                Err(
+                    InvocationError::Unknown(error)
+                    | InvocationError::Failed(error)
+                    | InvocationError::Retryable(error),
+                ) => return failed("", error),
+            }
+        }
+        let attempts = match self.execution_store.list_attempts(&wid).await {
             Ok(v) => v,
             Err(e) => return failed("", e),
-        } {
+        };
+        for (index, attempt) in attempts.iter().enumerate() {
             if attempt.delivery_state == DeliveryState::Terminal {
                 if attempt.output.is_some() {
+                    continue;
+                }
+                let superseded_by_success = attempts[index + 1..].iter().any(|later| {
+                    later.owner.scope == attempt.owner.scope && later.output.is_some()
+                });
+                if superseded_by_success {
                     continue;
                 }
                 return failed(
                     attempt.owner.scope.node_id().unwrap_or("planner"),
                     attempt
                         .diagnostic
+                        .clone()
                         .unwrap_or_else(|| "saved remote attempt is terminal".into()),
                 );
             }
-            if attempt.delivery_state == DeliveryState::DeliveryUnknown && attempt.task_id.is_none()
-            {
-                return failed(
-                    attempt.owner.scope.node_id().unwrap_or("planner"),
-                    format!(
-                        "attempt {} has unknown delivery; operator reconciliation is required",
-                        attempt.attempt_id
-                    ),
-                );
+            if attempt.task_id.is_none() {
+                let retry_same_message = match attempt.delivery_state {
+                    DeliveryState::Prepared => true,
+                    DeliveryState::PossiblySent | DeliveryState::DeliveryUnknown
+                        if attempt.target.replay_same_message_id =>
+                    {
+                        if attempt.delivery_state == DeliveryState::PossiblySent {
+                            if let Err(error) = self
+                                .execution_store
+                                .mark_delivery_unknown(
+                                    &attempt.attempt_id,
+                                    driver,
+                                    "recovered possibly-sent attempt without remote task ID",
+                                )
+                                .await
+                            {
+                                return failed("", error);
+                            }
+                        }
+                        if let Err(error) = self
+                            .execution_store
+                            .rearm_attempt_replay(&attempt.attempt_id, driver)
+                            .await
+                        {
+                            return failed("", error);
+                        }
+                        true
+                    }
+                    DeliveryState::PossiblySent | DeliveryState::DeliveryUnknown => {
+                        return failed(
+                            attempt.owner.scope.node_id().unwrap_or("planner"),
+                            format!("attempt {} has unknown delivery without a task ID; same-message-ID replay is disabled", attempt.attempt_id),
+                        );
+                    }
+                    DeliveryState::Accepted => {
+                        return failed(
+                            attempt.owner.scope.node_id().unwrap_or("planner"),
+                            format!(
+                                "accepted attempt {} has no remote task ID or committed output",
+                                attempt.attempt_id
+                            ),
+                        );
+                    }
+                    _ => false,
+                };
+                if retry_same_message {
+                    match self
+                        .invoke(
+                            &attempt.target,
+                            &attempt.outbound,
+                            &attempt.attempt_id,
+                            driver,
+                        )
+                        .await
+                    {
+                        Ok(
+                            InvocationResult::Direct(value) | InvocationResult::Completed(value),
+                        ) => {
+                            if let Err(error) = self
+                                .execution_store
+                                .commit_output(&attempt.attempt_id, driver, value)
+                                .await
+                            {
+                                return failed("", error);
+                            }
+                        }
+                        Err(InvocationError::Parked) => {}
+                        Err(
+                            InvocationError::Unknown(error)
+                            | InvocationError::Failed(error)
+                            | InvocationError::Retryable(error),
+                        ) => return failed("", error),
+                    }
+                    continue;
+                }
             }
             if let Some(task_id) = attempt.task_id.as_deref() {
                 let client = match self.client(&attempt.target) {
@@ -1213,6 +1387,19 @@ impl Orchestrator {
             Ok(None) => return failed(node_id, "attempt not found"),
             Err(e) => return failed(node_id, e),
         };
+        if attempt.owner.workflow_id != workflow_id.to_string()
+            || attempt
+                .owner
+                .scope
+                .node_id()
+                .is_some_and(|owner_node| owner_node != node_id)
+            || (attempt.owner.scope == AttemptScope::Planning && node_id != "planner")
+        {
+            return failed(
+                node_id,
+                "gate does not belong to the requested workflow node",
+            );
+        }
         let (Some(task_id), Some(context_id)) =
             (attempt.task_id.as_deref(), attempt.context_id.as_deref())
         else {
@@ -1276,7 +1463,10 @@ impl Orchestrator {
                     Ok(t) => t,
                     Err(e) => return failed(&node.id, e),
                 };
-                if let Err(error) = self.validate_data_modes(&target, true, false).await {
+                if let Err(error) = self
+                    .validate_data_modes(&target, node.capability.as_deref(), true, false)
+                    .await
+                {
                     return failed(&node.id, error);
                 }
             }
@@ -1351,6 +1541,20 @@ impl Orchestrator {
             .get_task(&attempt.target.interface, task_id, None)
             .await
             .map_err(|e| InvocationError::Unknown(e.to_string()))?;
+        if remote.status.state == TaskState::InputRequired {
+            let current_request = gate_from_task(&remote, &attempt.attempt_id, None)
+                .map_err(InvocationError::Failed)?;
+            if current_request.key.identity != gate.request.key.identity
+                || current_request.kind != gate.request.kind
+                || current_request.prompt != gate.request.prompt
+                || current_request.details != gate.request.details
+                || current_request.options != gate.request.options
+            {
+                return Err(InvocationError::Failed(
+                    "remote input request changed since the saved decision".into(),
+                ));
+            }
+        }
         if remote.status.state != TaskState::InputRequired {
             if matches!(
                 gate.outbox_state,
@@ -1431,11 +1635,15 @@ impl Orchestrator {
         for (workflow_id, node_id) in &expired {
             if let Ok(Some((_, _))) = self.execution_store.load_execution(workflow_id).await {
                 if let Ok(attempts) = self.execution_store.list_attempts(workflow_id).await {
-                    if let Some(attempt) = attempts
-                        .into_iter()
-                        .rev()
-                        .find(|a| a.owner.scope.node_id() == Some(node_id.as_str()))
+                    if let Some(attempt) = attempts.into_iter().rev().find(|attempt| match &attempt
+                        .owner
+                        .scope
                     {
+                        AttemptScope::Planning => node_id == "planner",
+                        AttemptScope::Node {
+                            node_id: owner_node,
+                        } => owner_node == node_id,
+                    }) {
                         if let Some(task_id) = attempt.task_id.as_deref() {
                             let outcome = match self.client(&attempt.target) {
                                 Ok(client) => match client

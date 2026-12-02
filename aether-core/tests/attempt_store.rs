@@ -384,6 +384,96 @@ async fn competing_decisions_claim_one_gate_and_a_later_gate_is_distinct() {
 }
 
 #[tokio::test]
+async fn expired_execution_gate_deadline_fails_its_attempt_and_node() {
+    let store = temp_store().await;
+    let attempt_id = running_attempt(&store, "wf-expiry", "driver-a").await;
+    store
+        .park(
+            &attempt_id,
+            "driver-a",
+            gate(
+                &attempt_id,
+                "expired-request",
+                Some("2000-01-01T00:00:00+00:00".into()),
+            ),
+        )
+        .await
+        .unwrap();
+    let expired = store
+        .expire_gates("2030-01-01T00:00:00+00:00")
+        .await
+        .unwrap();
+    assert_eq!(expired, vec![("wf-expiry".into(), "n".into())]);
+    let gate = store
+        .load_gate(&gate(&attempt_id, "expired-request", None).key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gate.state, aether_core::GateState::Expired);
+    assert_eq!(
+        store
+            .load_attempt(&attempt_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .delivery_state,
+        DeliveryState::Terminal
+    );
+    let (execution, nodes) = store.load_execution("wf-expiry").await.unwrap().unwrap();
+    assert_eq!(execution.status, ExecutionStatus::Failed);
+    assert_eq!(nodes[0].status, aether_core::NodeStatus::Failed);
+}
+
+#[tokio::test]
+async fn terminal_status_write_is_fenced_to_the_active_driver() {
+    let store = temp_store().await;
+    store
+        .create_execution("wf-fence", "{}", "{}", &["n".into()])
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    assert!(store
+        .claim_execution(
+            "wf-fence",
+            "driver-a",
+            &now.to_rfc3339(),
+            &(now + chrono::Duration::minutes(2)).to_rfc3339(),
+        )
+        .await
+        .unwrap());
+    assert!(store
+        .finish_execution_fenced(
+            "wf-fence",
+            "driver-stale",
+            ExecutionStatus::Failed,
+            None,
+            Some("stale"),
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        store
+            .load_execution("wf-fence")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .status,
+        ExecutionStatus::Running
+    );
+    store
+        .finish_execution_fenced(
+            "wf-fence",
+            "driver-a",
+            ExecutionStatus::Succeeded,
+            Some("{}"),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn accepted_attempt_reopens_with_original_target_binding_body_and_remote_state() {
     let file = NamedTempFile::new().unwrap();
     let path = file.path().to_str().unwrap().to_owned();

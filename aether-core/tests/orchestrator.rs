@@ -1,4 +1,6 @@
-use aether_core::card_registry::{CardRegistry, RegistryPolicy, RegistryStore};
+use aether_core::a2a_client::{Message, Part, SendMessageRequest};
+use aether_core::card_registry::{CardRegistry, DestinationConfig, RegistryPolicy, RegistryStore};
+use aether_core::execution_store::{AttemptOwner, AttemptScope};
 use aether_core::orchestrator::Orchestrator;
 use aether_core::{ExecutionStore, Outcome};
 use axum::{
@@ -7,8 +9,9 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use tempfile::NamedTempFile;
@@ -30,7 +33,7 @@ where
         "name": name,
         "supportedInterfaces": [{"url":endpoint,"protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
         "defaultInputModes": ["application/json"], "defaultOutputModes": ["application/json"],
-        "skills": skills.into_iter().map(|id| json!({"id":id,"name":id,"inputModes":["application/json"],"outputModes":["application/json"]})).collect::<Vec<_>>()
+        "skills": skills.into_iter().map(|id| json!({"id":id,"name":id,"inputModes":if id == "text-only" { vec!["text/plain"] } else { vec!["application/json"] },"outputModes":["application/json"]})).collect::<Vec<_>>()
     });
     let handler: Arc<dyn Fn(Value) -> Value + Send + Sync> = Arc::new(handler);
     let app = Router::new()
@@ -190,6 +193,120 @@ async fn a2a_named_fan_in_preserves_upstream_node_ids() {
 }
 
 #[tokio::test]
+async fn a2a_parked_branch_does_not_block_newly_ready_sibling_work() {
+    let dag = json!({"nodes":[
+        {"id":"needs_input","capability":"needs_input","depends_on":[]},
+        {"id":"source","capability":"source","depends_on":[]},
+        {"id":"child","capability":"child","depends_on":["source"]}
+    ]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let gate = agent("gate", vec!["needs_input"], |request| {
+        if request["method"] == "SendMessage" {
+            json!({"task":{"id":"gate-task","contextId":"gate-context","status":{"state":"TASK_STATE_SUBMITTED"}}})
+        } else {
+            json!({"id":"gate-task","contextId":"gate-context","status":{"state":"TASK_STATE_INPUT_REQUIRED","message":{"messageId":"prompt","role":"ROLE_AGENT","parts":[{"text":"Need input"}]}}})
+        }
+    }).await;
+    let source = agent("source", vec!["source"], |_| {
+        json!({"message":{"messageId":"source-out","role":"ROLE_AGENT","parts":[{"data":{"v":1}}]}})
+    }).await;
+    let child_calls = Arc::new(AtomicUsize::new(0));
+    let child_count = child_calls.clone();
+    let child = agent("child", vec!["child"], move |_| {
+        child_count.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"child-out","role":"ROLE_AGENT","parts":[{"text":"ran"}]}})
+    })
+    .await;
+    let (registry, _) = stores();
+    for fixture in [&planner, &gate, &source, &child] {
+        register(&registry, fixture).await;
+    }
+    let result = Orchestrator::new(registry, stores().1)
+        .submit(json!(null))
+        .await;
+    assert!(matches!(result, Outcome::Suspended { .. }), "{result:?}");
+    assert_eq!(child_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a2a_selected_skill_controls_json_mode_validation() {
+    let dag =
+        json!({"nodes":[{"id":"work","agent":"worker","capability":"text-only","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = agent("worker", vec!["json-first", "text-only"], move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"w","role":"ROLE_AGENT","parts":[{"text":"unexpected"}]}})
+    })
+    .await;
+    let (registry, _) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let result = Orchestrator::new(registry, stores().1)
+        .submit(json!(null))
+        .await;
+    assert!(matches!(result, Outcome::Failed { .. }), "{result:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a2a_configured_credential_requires_an_advertised_bearer_security_requirement() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let worker_count = worker_calls.clone();
+    let worker = agent("worker", vec!["work"], move |_| {
+        worker_count.fetch_add(1, Ordering::SeqCst);
+        json!({"message":{"messageId":"w","role":"ROLE_AGENT","parts":[{"text":"unexpected"}]}})
+    })
+    .await;
+    let card_file = NamedTempFile::new().unwrap();
+    let card_path = card_file.path().to_owned();
+    std::mem::forget(card_file);
+    let exec_file = NamedTempFile::new().unwrap();
+    let exec_path = exec_file.path().to_owned();
+    std::mem::forget(exec_file);
+    let registry = CardRegistry::new(
+        RegistryStore::open(card_path.to_str().unwrap()).unwrap(),
+        RegistryPolicy {
+            allow_loopback_http: true,
+            destinations: vec![DestinationConfig {
+                interface_url: worker.endpoint.clone(),
+                credential_ref: Some("worker-token".into()),
+                replay_same_message_id: false,
+            }],
+            ..RegistryPolicy::default()
+        },
+    );
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let orchestrator = Orchestrator::new(
+        registry,
+        ExecutionStore::open(exec_path.to_str().unwrap()).unwrap(),
+    )
+    .with_credentials(HashMap::from([("worker-token".into(), "secret".into())]));
+    let result = orchestrator.submit(json!(null)).await;
+    assert!(matches!(result, Outcome::Failed { .. }), "{result:?}");
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a2a_planner_input_required_is_saved_as_a_local_gate() {
     let planner = agent("planner", vec!["plan"], |request| {
         if request["method"] == "SendMessage" {
@@ -253,7 +370,7 @@ async fn a2a_missing_planner_persists_terminal_workflow_failure() {
 }
 
 #[tokio::test]
-async fn a2a_decision_resumes_the_saved_task_and_commits_its_output() {
+async fn a2a_recovery_delivers_a_saved_decision_and_commits_its_output() {
     let dag = json!({"nodes":[{"id":"gate","capability":"gate","depends_on":[]}]});
     let planner = agent(
         "planner",
@@ -292,18 +409,51 @@ async fn a2a_decision_resumes_the_saved_task_and_commits_its_output() {
         .await
         .unwrap()
         .remove(0);
-    let result = orchestrator
+    let other_workflow = uuid::Uuid::new_v4();
+    orchestrator
+        .accept_goal(other_workflow, json!({"goal":"other"}))
+        .await
+        .unwrap();
+    let input = aether_core::GateDecisionInput::Option {
+        option_id: "allow_once".into(),
+        value: None,
+        reason: None,
+    };
+    let rejected = orchestrator
         .resume_execution(
-            workflow_id,
+            other_workflow,
             "gate",
-            gate.request.key,
-            aether_core::GateDecisionInput::Option {
-                option_id: "allow_once".into(),
-                value: None,
-                reason: None,
-            },
+            gate.request.key.clone(),
+            input.clone(),
         )
         .await;
+    assert!(matches!(rejected, Outcome::Failed { .. }));
+    assert_eq!(
+        exec.load_gate(&gate.request.key)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        aether_core::GateState::Open,
+        "cross-workflow mismatch must be rejected before recording the decision"
+    );
+    let attempt = exec
+        .load_attempt(&gate.request.key.attempt_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let decision = gate
+        .request
+        .build_decision(
+            &input,
+            attempt.task_id.as_deref().unwrap(),
+            attempt.context_id.as_deref().unwrap(),
+        )
+        .unwrap();
+    exec.record_decision(gate.request.key, decision)
+        .await
+        .unwrap();
+    let result = orchestrator.recover(workflow_id).await;
     assert!(
         matches!(result, Outcome::Success(ref value) if value["gate"]["answer"] == 42),
         "{result:?}"
@@ -316,6 +466,74 @@ async fn a2a_decision_resumes_the_saved_task_and_commits_its_output() {
             .filter(|a| matches!(&a.owner.scope, aether_core::AttemptScope::Node { node_id } if node_id == "gate"))
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn a2a_recovery_rejects_a_saved_decision_for_a_changed_remote_prompt() {
+    let dag = json!({"nodes":[{"id":"gate","capability":"gate","depends_on":[]}]});
+    let planner = agent(
+        "planner",
+        vec!["plan"],
+        move |_| json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}}),
+    )
+    .await;
+    let sends = Arc::new(AtomicUsize::new(0));
+    let send_count = sends.clone();
+    let changed_prompt = Arc::new(AtomicBool::new(false));
+    let prompt_changed = changed_prompt.clone();
+    let worker = agent("gate", vec!["gate"], move |request| {
+        if request["method"] == "SendMessage" {
+            send_count.fetch_add(1, Ordering::SeqCst);
+            json!({"task":{"id":"worker-task","contextId":"ctx","status":{"state":"TASK_STATE_SUBMITTED"}}})
+        } else {
+            if prompt_changed.load(Ordering::SeqCst) {
+                json!({"id":"worker-task","contextId":"ctx","status":{"state":"TASK_STATE_INPUT_REQUIRED","message":{"messageId":"different-prompt","role":"ROLE_AGENT","parts":[{"text":"A different question"}]}}})
+            } else {
+                json!({"id":"worker-task","contextId":"ctx","status":{"state":"TASK_STATE_INPUT_REQUIRED","message":{"messageId":"original-prompt","role":"ROLE_AGENT","parts":[{"text":"Original question"}]}}})
+            }
+        }
+    }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let orchestrator = Orchestrator::new(registry, exec.clone());
+    let workflow_id = uuid::Uuid::new_v4();
+    let first = orchestrator
+        .submit_with_id(workflow_id, json!({"goal":"x"}))
+        .await;
+    assert!(matches!(first, Outcome::Suspended { .. }));
+    let gate = orchestrator
+        .pending_requests(workflow_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let attempt = exec
+        .load_attempt(&gate.request.key.attempt_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let decision = gate
+        .request
+        .build_decision(
+            &aether_core::GateDecisionInput::Text {
+                text: "saved answer".into(),
+            },
+            attempt.task_id.as_deref().unwrap(),
+            attempt.context_id.as_deref().unwrap(),
+        )
+        .unwrap();
+    exec.record_decision(gate.request.key, decision)
+        .await
+        .unwrap();
+
+    changed_prompt.store(true, Ordering::SeqCst);
+    let result = orchestrator.recover(workflow_id).await;
+    assert!(matches!(result, Outcome::Failed { .. }), "{result:?}");
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        1,
+        "saved reply must not be sent to a changed prompt"
     );
 }
 
@@ -398,9 +616,11 @@ async fn a2a_confirmed_remote_failure_retries_with_a_new_attempt_message_id() {
         "{outcome:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let saved_ids = ids.lock().unwrap();
-    assert_eq!(saved_ids.len(), 2);
-    assert_ne!(saved_ids[0], saved_ids[1]);
+    {
+        let saved_ids = ids.lock().unwrap();
+        assert_eq!(saved_ids.len(), 2);
+        assert_ne!(saved_ids[0], saved_ids[1]);
+    }
     assert_eq!(
         exec.list_attempts(&workflow_id.to_string())
             .await
@@ -486,6 +706,71 @@ async fn a2a_confirmed_failure_uses_configured_fallback_agent() {
     );
     assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a2a_recovery_activates_a_committed_planner_checkpoint() {
+    let dag = json!({"nodes":[{"id":"work","capability":"work","depends_on":[]}]});
+    let planner = agent("planner", vec!["plan"], |_| {
+        json!({"message":{"messageId":"unused-planner","role":"ROLE_AGENT","parts":[{"data":null}]}})
+    }).await;
+    let worker = agent("worker", vec!["work"], |_| {
+        json!({"message":{"messageId":"worker-output","role":"ROLE_AGENT","parts":[{"text":"done"}]}})
+    }).await;
+    let (registry, exec) = stores();
+    register(&registry, &planner).await;
+    register(&registry, &worker).await;
+    let orchestrator = Orchestrator::new(registry.clone(), exec.clone());
+    let workflow_id = uuid::Uuid::new_v4();
+    orchestrator
+        .accept_goal(workflow_id, json!({"goal":"recover"}))
+        .await
+        .unwrap();
+
+    let driver = "checkpoint-driver";
+    let now = chrono::Utc::now();
+    assert!(exec
+        .claim_execution(
+            &workflow_id.to_string(),
+            driver,
+            &now.to_rfc3339(),
+            &(now + chrono::Duration::minutes(2)).to_rfc3339(),
+        )
+        .await
+        .unwrap());
+    let target = registry.resolve(None, Some("plan")).await.unwrap();
+    let mut outbound = Message::user(vec![Part::text("saved planner request")]);
+    outbound.message_id = "saved-planner-message".into();
+    let attempt = exec
+        .begin_attempt(
+            AttemptOwner {
+                workflow_id: workflow_id.to_string(),
+                driver_id: driver.into(),
+                scope: AttemptScope::Planning,
+            },
+            target,
+            SendMessageRequest::new(outbound),
+        )
+        .await
+        .unwrap();
+    exec.mark_potentially_sent(&attempt.attempt_id, driver)
+        .await
+        .unwrap();
+    exec.mark_direct_result_accepted(&attempt.attempt_id, driver)
+        .await
+        .unwrap();
+    exec.commit_output(&attempt.attempt_id, driver, dag)
+        .await
+        .unwrap();
+    exec.release_execution(&workflow_id.to_string(), driver)
+        .await
+        .unwrap();
+
+    let recovered = orchestrator.recover(workflow_id).await;
+    assert!(
+        matches!(recovered, Outcome::Success(ref value) if value["work"] == "done"),
+        "{recovered:?}"
+    );
 }
 
 #[tokio::test]

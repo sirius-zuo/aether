@@ -99,7 +99,7 @@ fn authorized(registry: &CardRegistry, headers: &HeaderMap) -> bool {
         .policy()
         .management_token
         .as_ref()
-        .map_or(true, |token| {
+        .is_none_or(|token| {
             let expected = format!("Bearer {token}");
             headers
                 .get(axum::http::header::AUTHORIZATION)
