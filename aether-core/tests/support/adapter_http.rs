@@ -13,6 +13,7 @@ pub const ATTACHMENT: &str = "fixture-attachment";
 
 pub struct Host {
     pub origin: String,
+    pub backend: String,
     pub registry: CardRegistry,
     pub client: reqwest::Client,
     pub _db: tempfile::NamedTempFile,
@@ -30,25 +31,50 @@ pub async fn host(url: &str) -> Host {
 }
 
 pub async fn host_with_timeout(url: &str, permission_timeout_secs: Option<u32>) -> Host {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let db = tempfile::NamedTempFile::new().unwrap();
-    let store = CardRegistryStore::open(db.path().to_str().unwrap()).unwrap();
-    let registry = CardRegistry::new(
-        store,
-        RegistryPolicy {
-            management_token: Some(MANAGEMENT.into()),
-            allow_loopback_http: true,
-            ..RegistryPolicy::default()
-        },
-    );
-    let entry = AttachmentEntry {
+    extended_host(url, None, permission_timeout_secs, None).await
+}
+
+pub async fn extended_host(
+    url: &str,
+    replacement: Option<&str>,
+    permission_timeout_secs: Option<u32>,
+    proxy_origin: Option<String>,
+) -> Host {
+    let entry = attachment_entry(url, "/agent/workspace", permission_timeout_secs);
+    let mut attachments = HashMap::from([
+        ("peer-a".into(), entry.clone()),
+        (
+            "no-credential".into(),
+            AttachmentEntry {
+                a2a_credential_ref: "absent".into(),
+                ..entry.clone()
+            },
+        ),
+    ]);
+    if let Some(url) = replacement {
+        attachments.insert(
+            "peer-b".into(),
+            AttachmentEntry {
+                url: url.into(),
+                ..entry
+            },
+        );
+    }
+    host_by_entries(attachments, proxy_origin).await
+}
+
+pub fn attachment_entry(
+    url: &str,
+    cwd: &str,
+    permission_timeout_secs: Option<u32>,
+) -> AttachmentEntry {
+    AttachmentEntry {
         url: url.into(),
         attachment_credential_ref: "peer".into(),
         a2a_credential_ref: "workflow".into(),
         workspace_ref: "test-workspace".into(),
         defaults: SessionDefaults {
-            cwd: "/agent/workspace".into(),
+            cwd: cwd.into(),
             mcp_servers: vec![],
         },
         permission_timeout_secs,
@@ -59,22 +85,32 @@ pub async fn host_with_timeout(url: &str, permission_timeout_secs: Option<u32>) 
             input_modes: vec![],
             output_modes: vec![],
         }],
-    };
+    }
+}
+
+pub async fn host_by_entries(
+    attachments: HashMap<String, AttachmentEntry>,
+    proxy_origin: Option<String>,
+) -> Host {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = format!("http://{}", listener.local_addr().unwrap());
+    let origin = proxy_origin.unwrap_or_else(|| backend.clone());
+    let db = tempfile::NamedTempFile::new().unwrap();
+    let store = CardRegistryStore::open(db.path().to_str().unwrap()).unwrap();
+    let registry = CardRegistry::new(
+        store,
+        RegistryPolicy {
+            management_token: Some(MANAGEMENT.into()),
+            allow_loopback_http: true,
+            ..RegistryPolicy::default()
+        },
+    );
     let adapter = Adapter::new(
         registry.clone(),
         AdapterConfig {
             public_origin: origin.clone(),
             management_principal: "owner".into(),
-            attachments: HashMap::from([
-                ("peer-a".into(), entry.clone()),
-                (
-                    "no-credential".into(),
-                    AttachmentEntry {
-                        a2a_credential_ref: "absent".into(),
-                        ..entry
-                    },
-                ),
-            ]),
+            attachments,
         },
         HashMap::from([
             ("peer".into(), ATTACHMENT.into()),
@@ -86,6 +122,7 @@ pub async fn host_with_timeout(url: &str, permission_timeout_secs: Option<u32>) 
     let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Host {
         origin,
+        backend,
         registry,
         client: reqwest::Client::new(),
         _db: db,

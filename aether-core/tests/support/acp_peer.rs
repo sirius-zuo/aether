@@ -10,6 +10,12 @@ pub struct Peer {
     worker: JoinHandle<()>,
 }
 
+impl Peer {
+    pub fn disconnect(&self) {
+        self.worker.abort();
+    }
+}
+
 impl Drop for Peer {
     fn drop(&mut self) {
         self.worker.abort();
@@ -22,6 +28,10 @@ pub async fn peer(name: &'static str) -> Peer {
 
 pub async fn peer_with_session_barrier(name: &'static str, hold_new: bool) -> Peer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    peer_on(listener, name, hold_new)
+}
+
+pub fn peer_on(listener: TcpListener, name: &'static str, hold_new: bool) -> Peer {
     let url = format!("ws://{}/acp", listener.local_addr().unwrap());
     let (observed, requests) = mpsc::unbounded_channel();
     let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();

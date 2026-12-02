@@ -1,5 +1,7 @@
+#[allow(dead_code)]
 #[path = "support/acp_peer.rs"]
 mod acp_peer;
+#[allow(dead_code)]
 #[path = "support/adapter_http.rs"]
 mod adapter_http;
 

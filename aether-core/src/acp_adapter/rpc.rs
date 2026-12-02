@@ -34,6 +34,10 @@ pub(super) enum TurnCommand {
 pub(crate) fn routes(adapter: Adapter) -> Router {
     Router::new()
         .route("/registry/acp-instances", post(register))
+        .route(
+            "/registry/acp-instances/clear-workspace-hold",
+            post(clear_hold),
+        )
         .route("/adapted/:binding/agent-card.json", get(card))
         .route("/adapted/:binding/a2a", post(rpc))
         .with_state(adapter)
@@ -55,6 +59,29 @@ async fn register(
         )
             .into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClearHold {
+    workspace_ref: String,
+}
+
+async fn clear_hold(
+    State(adapter): State<Adapter>,
+    headers: HeaderMap,
+    Json(request): Json<ClearHold>,
+) -> Response {
+    if !adapter.manage(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match adapter.clear_hold(&request.workspace_ref).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -256,6 +283,17 @@ async fn send(
     let owner_binding = binding.clone();
     let caller = principal.to_owned();
     let accepted = tokio::spawn(async move {
+        if let Some(receipt) = owner
+            .store
+            .receipt(&owner_binding.id, &caller, &request.message)
+            .await
+            .map_err(|error| RpcError::invalid(error.to_string()))?
+        {
+            return Ok(receipt);
+        }
+        if !owner.is_live(&owner_binding.id).await {
+            return Err(RpcError::invalid("binding has no live ACP attachment"));
+        }
         let accepted = owner
             .store
             .accept_message(&owner_binding.id, &caller, &request)
@@ -269,6 +307,9 @@ async fn send(
             tokio::spawn(async move {
                 run_task(&owner, &owner_binding, &caller, stored, parts, commands).await;
                 owner.controls.lock().await.remove(&id);
+                if let Err(error) = owner.close_when_idle(&owner_binding.id).await {
+                    tracing::error!(%error, "could not close retired ACP attachment");
+                }
             });
         }
         Ok::<_, RpcError>(accepted)
@@ -526,6 +567,15 @@ async fn run_task(
         None => Err(AcpError::Transport("binding has no live attachment".into())),
     };
     if let Err(error) = result {
+        if matches!(error, AcpError::Transport(_)) || !adapter.is_live(&binding.id).await {
+            if let Err(recovery) = adapter
+                .lose_binding(&binding.id, binding.generation, &error.to_string())
+                .await
+            {
+                tracing::error!(%recovery, "could not settle interrupted ACP turn");
+            }
+            return;
+        }
         let Ok(current) = lookup(adapter, binding, principal, &id).await else {
             return;
         };
@@ -582,7 +632,9 @@ async fn drive(
         .await
         .map_err(persistence)?
     {
-        return Ok(());
+        return Err(AcpError::Protocol(
+            "dispatch was superseded or workspace is held".into(),
+        ));
     }
     let mut revision = stored.revision + 1;
     status(&mut task, TaskState::Working, None);
@@ -712,6 +764,11 @@ async fn drive(
                 Err(AcpError::Transport("cancellation timed out; workspace effects are uncertain".into()))
             },
         };
+        if matches!(result, Err(AcpError::Transport(_))) || !live.attachment.is_live() {
+            return result
+                .map(|_| ())
+                .and(Err(AcpError::Transport("ACP attachment lost".into())));
+        }
         let (state, diagnostic, artifacts) = output.finish(result);
         task.artifacts = artifacts;
         status(&mut task, state, diagnostic.map(Part::text));

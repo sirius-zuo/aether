@@ -170,7 +170,7 @@ pub struct Acceptance {
 
 #[derive(Clone)]
 pub struct AdapterStore {
-    registry: RegistryStore,
+    pub(super) registry: RegistryStore,
 }
 
 impl AdapterStore {
@@ -374,7 +374,9 @@ impl AdapterStore {
                  WHERE binding_id=?1 AND principal=?2 AND id=?3 AND revision=?4
                    AND dispatched=0 AND terminal=0
                    AND EXISTS (SELECT 1 FROM acp_bindings
-                       WHERE id=?1 AND state IN ('active','retiring'))
+                       WHERE id=?1 AND state IN ('active','retiring')
+                         AND NOT EXISTS (SELECT 1 FROM acp_workspace_holds h
+                            WHERE h.workspace_ref=json_extract(config,'$.workspace_ref')))
                    AND EXISTS (SELECT 1 FROM acp_contexts c WHERE c.binding_id=?1
                         AND c.principal=?2 AND c.id=acp_tasks.context_id AND c.session_id IS NOT NULL)",
                 params![binding, principal, id, revision],

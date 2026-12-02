@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "support/acp_peer.rs"]
 mod acp_peer;
 

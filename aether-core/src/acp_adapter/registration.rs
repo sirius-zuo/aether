@@ -135,6 +135,13 @@ impl Adapter {
                 .is_some_and(|token| authenticates(headers, token))
     }
 
+    pub(super) fn has_workspace(&self, workspace: &str) -> bool {
+        self.config
+            .attachments
+            .values()
+            .any(|entry| entry.workspace_ref == workspace)
+    }
+
     pub(super) fn principal(&self, binding: &Binding, headers: &HeaderMap) -> Option<String> {
         let reference = &binding.config.credential_ref;
         self.credentials
@@ -202,7 +209,16 @@ impl Adapter {
             public_origin: self.config.public_origin.clone(),
             credential_ref: entry.a2a_credential_ref.clone(),
         };
-        let binding = self.store.reserve_binding(config).await?;
+        let mut binding = self.store.reserve_binding(config.clone()).await?;
+        if binding.state == BindingState::Active && !self.is_live(&binding.id).await {
+            self.lose_binding(
+                &binding.id,
+                binding.generation,
+                "active attachment was lost",
+            )
+            .await?;
+            binding = self.store.reserve_binding(config).await?;
+        }
         if binding.state == BindingState::Active {
             let live = self.live.read().await.get(&binding.id).cloned();
             if !live.is_some_and(|live| live.attachment.is_live()) {
@@ -270,17 +286,53 @@ impl Adapter {
                 card,
             },
         );
+        let owner = self.clone();
+        let id = binding.id.clone();
+        let generation = binding.generation;
+        let connection = self
+            .live
+            .read()
+            .await
+            .get(&id)
+            .map(|live| live.attachment.clone())
+            .ok_or_else(|| error("staged attachment was lost"))?;
+        tokio::spawn(async move {
+            let reason = connection.disconnected().await;
+            if let Err(error) = owner
+                .lose_binding(&id, generation, &reason.to_string())
+                .await
+            {
+                tracing::error!(%error, binding = %id, "could not reconcile lost ACP attachment");
+            }
+        });
         let Registration {
             registration_id,
             card_url,
             ..
         } = self.registry.activate_binding(binding).await?;
+        if !self.is_live(&binding.id).await {
+            self.lose_binding(
+                &binding.id,
+                binding.generation,
+                "attachment lost during activation",
+            )
+            .await?;
+            return Err(error("attachment lost during activation"));
+        }
         Ok(RegisteredInstance {
             registration_id,
             card_url,
             endpoint: binding.endpoint.clone(),
             binding_id: binding.id.clone(),
         })
+    }
+
+    pub(super) async fn is_live(&self, id: &str) -> bool {
+        self.live
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|live| live.attachment.is_live())
     }
 
     pub(super) fn notify(&self) {

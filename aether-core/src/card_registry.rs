@@ -438,19 +438,19 @@ impl RegistryStore {
     }
 
     async fn deregister(&self, id: &str) -> Result<bool, AetherError> {
-        let conn = self.conn.clone();
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "DELETE FROM registrations WHERE registration_id=?1",
-                params![id],
+        self.transaction(move |tx| {
+            tx.execute(
+                "UPDATE acp_bindings SET state='retiring'
+                  WHERE registration_id=?1 AND state='active'",
+                [&id],
             )
-            .map(|changed| changed > 0)
-            .map_err(registry_error)
+            .map_err(registry_error)?;
+            tx.execute("DELETE FROM registrations WHERE registration_id=?1", [&id])
+                .map(|changed| changed > 0)
+                .map_err(registry_error)
         })
         .await
-        .map_err(registry_error)?
     }
 }
 
