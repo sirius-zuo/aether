@@ -543,3 +543,224 @@ async fn failed_turn_on_live_connection_does_not_disable_the_binding() {
         prompt["params"]["sessionId"]
     );
 }
+
+#[tokio::test]
+async fn failed_second_registry_start_does_not_fence_the_listener_owner() {
+    let mut peer = peer("a").await;
+    let host = host(&peer.url).await;
+    let registration = host.register().await;
+    peer.requests.recv().await.unwrap();
+    let task = rpc(
+        &host,
+        &registration.endpoint,
+        "SendMessage",
+        send_params("first"),
+    )
+    .await["result"]["task"]
+        .clone();
+    peer.requests.recv().await.unwrap();
+    let prompt = peer.requests.recv().await.unwrap();
+    peer.send
+        .send(ask(prompt["params"]["sessionId"].as_str().unwrap()))
+        .unwrap();
+    let gate = wait_state(
+        &host,
+        &registration.endpoint,
+        &task["id"],
+        "TASK_STATE_INPUT_REQUIRED",
+    )
+    .await;
+    let occupied = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let mut second = tokio::process::Command::new(env!("CARGO_BIN_EXE_aether"));
+    second
+        .kill_on_drop(true)
+        .env("AETHER_DB_PATH", host._db.path())
+        .env("AETHER_PORT", port.to_string())
+        .env("AETHER_ALLOW_LOOPBACK_HTTP", "true")
+        .env("AETHER_REGISTRY_TOKEN", MANAGEMENT)
+        .env(
+            "AETHER_ACP_ADAPTER_JSON",
+            json!({
+                "public_origin":host.origin,"management_principal":"owner","attachments":{}
+            })
+            .to_string(),
+        )
+        .env_remove("AETHER_CREDENTIALS_JSON")
+        .env_remove("AETHER_DESTINATION_CONFIG_JSON");
+    let outcome = timeout(Duration::from_secs(5), second.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!outcome.status.success());
+    assert!(String::from_utf8_lossy(&outcome.stderr).contains("Failed to bind port"));
+    assert_eq!(
+        rpc(
+            &host,
+            &registration.endpoint,
+            "GetTask",
+            json!({"id":task["id"]})
+        )
+        .await["result"],
+        gate
+    );
+    let request = &gate["status"]["message"]["parts"][0]["data"]["requestId"];
+    assert_eq!(
+        rpc(
+            &host,
+            &registration.endpoint,
+            "SendMessage",
+            answer(&task, request)
+        )
+        .await["result"]["task"]["id"],
+        task["id"]
+    );
+    assert_eq!(peer.requests.recv().await.unwrap()["id"], 7);
+    peer.send.send(stop(&prompt, "end_turn")).unwrap();
+}
+
+#[tokio::test]
+async fn loss_after_claim_keeps_uncertain_decision_and_does_not_replay() {
+    use aether_core::acp_adapter::store::{AdapterStore, PermissionState};
+    use aether_core::CardRegistryStore;
+    let mut peer = acp_peer::peer_with_blocked_callback_read("blocked").await;
+    let host = host(&peer.url).await;
+    let binding = host.register().await;
+    peer.requests.recv().await.unwrap();
+    let task = rpc(
+        &host,
+        &binding.endpoint,
+        "SendMessage",
+        send_params("initial"),
+    )
+    .await["result"]["task"]
+        .clone();
+    peer.requests.recv().await.unwrap();
+    let prompt = peer.requests.recv().await.unwrap();
+    let mut question = ask(prompt["params"]["sessionId"].as_str().unwrap());
+    // The fixture's small socket receive window and paused reader block this
+    // callback before the sender can confirm writing the WebSocket frame.
+    let option = "x".repeat(1_400_000);
+    question["params"]["options"][0]["optionId"] = json!(option);
+    peer.send.send(question).unwrap();
+    let id = task["id"].as_str().unwrap();
+    let question = wait_state(
+        &host,
+        &binding.endpoint,
+        &task["id"],
+        "TASK_STATE_INPUT_REQUIRED",
+    )
+    .await;
+    let request = &question["status"]["message"]["parts"][0]["data"]["requestId"];
+    let mut decision = answer(&task, request);
+    decision["message"]["parts"][0]["data"]["optionId"] = json!(option);
+    let accepted = rpc(&host, &binding.endpoint, "SendMessage", decision.clone()).await;
+    assert_eq!(accepted["result"]["task"]["id"], task["id"]);
+    let store =
+        AdapterStore::new(CardRegistryStore::open(host._db.path().to_str().unwrap()).unwrap());
+    let claimed = store
+        .get_task(&binding.binding_id, "workflow", id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claimed.permissions[0].state,
+        PermissionState::Claimed,
+        "callback write must still be unconfirmed when the peer is disconnected"
+    );
+    peer.disconnect();
+    wait_state(&host, &binding.endpoint, &task["id"], "TASK_STATE_FAILED").await;
+    let saved = store
+        .get_task(&binding.binding_id, "workflow", id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.permissions[0].state, PermissionState::Uncertain);
+    assert_eq!(
+        saved.permissions[0].decision_message_id.as_deref(),
+        Some("answer")
+    );
+    let duplicate = rpc(&host, &binding.endpoint, "SendMessage", decision).await;
+    assert_eq!(duplicate["result"]["task"]["id"], task["id"]);
+    assert_eq!(
+        duplicate["result"]["task"]["status"]["state"],
+        "TASK_STATE_FAILED"
+    );
+    assert!(peer.requests.try_recv().is_err());
+    let sql = rusqlite::Connection::open(host._db.path()).unwrap();
+    let held: bool = sql
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM acp_workspace_holds WHERE workspace_ref='test-workspace')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(held);
+}
+
+#[tokio::test]
+async fn refresh_fetched_before_retirement_cannot_restore_eligibility() {
+    let mut peer = peer("a").await;
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let public = format!("http://{}", front.local_addr().unwrap());
+    let host = extended_host(&peer.url, None, None, Some(public)).await;
+    // Match only a follow-up SendMessage so the initial submission is forwarded.
+    let proxy = ack_proxy::proxy(front, host.backend.clone(), true);
+    let registration = host.register().await;
+    peer.requests.recv().await.unwrap();
+    let task = rpc(
+        &host,
+        &registration.endpoint,
+        "SendMessage",
+        send_params("initial"),
+    )
+    .await["result"]["task"]
+        .clone();
+    peer.requests.recv().await.unwrap();
+    let prompt = peer.requests.recv().await.unwrap();
+    peer.send.send(stop(&prompt, "end_turn")).unwrap();
+    wait_state(
+        &host,
+        &registration.endpoint,
+        &task["id"],
+        "TASK_STATE_COMPLETED",
+    )
+    .await;
+    let (fetched, release) = proxy.delay_next_card();
+    let refreshing = {
+        let registry = host.registry.clone();
+        let id = registration.registration_id.clone();
+        tokio::spawn(async move { registry.refresh(&id).await })
+    };
+    timeout(Duration::from_secs(2), fetched)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(host
+        .registry
+        .deregister(&registration.registration_id)
+        .await
+        .unwrap());
+    release.send(()).unwrap();
+    assert!(refreshing.await.unwrap().is_err());
+    assert!(host.registry.resolve(None, Some("review")).await.is_err());
+    assert_eq!(
+        rpc(
+            &host,
+            &registration.endpoint,
+            "GetTask",
+            json!({"id":task["id"]})
+        )
+        .await["result"]["id"],
+        task["id"]
+    );
+    assert!(rpc(
+        &host,
+        &registration.endpoint,
+        "SendMessage",
+        send_params("new")
+    )
+    .await
+    .get("error")
+    .is_some());
+}

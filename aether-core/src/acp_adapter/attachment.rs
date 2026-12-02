@@ -121,12 +121,18 @@ pub struct PermissionCallback {
     id: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionDelivery {
+    Written,
+    TurnFinished,
+}
+
 impl PermissionCallback {
     pub async fn respond(
         &self,
         attachment: &Attachment,
         choice: Option<&str>,
-    ) -> Result<(), AcpError> {
+    ) -> Result<PermissionDelivery, AcpError> {
         let result = match choice {
             Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
             None => json!({"outcome":{"outcome":"cancelled"}}),
@@ -205,7 +211,7 @@ enum Command {
     Permission {
         callback: PermissionCallback,
         result: Value,
-        ack: Ack<()>,
+        ack: Ack<PermissionDelivery>,
     },
     Close,
 }
@@ -522,7 +528,7 @@ impl Owner {
                     .get_mut(&callback.session)
                     .filter(|turn| turn.id == callback.turn)
                 else {
-                    let _ = ack.send(Err(protocol("permission belongs to a closed ACP turn")));
+                    let _ = ack.send(Ok(PermissionDelivery::TurnFinished));
                     return Ok(());
                 };
                 let Some(position) = turn.callbacks.iter().position(|id| *id == callback.id) else {
@@ -537,7 +543,7 @@ impl Owner {
                     json!({"jsonrpc":"2.0","id":callback.id,"result":result}),
                 )
                 .await;
-                let _ = ack.send(result.clone());
+                let _ = ack.send(result.clone().map(|()| PermissionDelivery::Written));
                 result
             }
             Command::Close => unreachable!("handled by the socket loop"),

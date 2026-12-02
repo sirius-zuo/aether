@@ -7,7 +7,7 @@ use super::{
 use crate::{AetherError, AgentCard, AgentInterface, AgentSkill, CardRegistry, Registration};
 use axum::http::{header::AUTHORIZATION, HeaderMap};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{watch, Mutex, RwLock};
 
@@ -85,7 +85,7 @@ pub(super) struct LiveBinding {
     pub(super) attachment: Attachment,
     pub(super) defaults: SessionDefaults,
     pub(super) permission_timeout_secs: Option<u32>,
-    card: AgentCard,
+    card: Value,
 }
 
 impl Adapter {
@@ -150,7 +150,7 @@ impl Adapter {
             .map(|_| reference.clone())
     }
 
-    pub(super) async fn card(&self, id: &str) -> Result<Option<AgentCard>, AetherError> {
+    pub(super) async fn card(&self, id: &str) -> Result<Option<Value>, AetherError> {
         let live = self.live.read().await.get(id).cloned();
         let Some(live) = live else { return Ok(None) };
         let valid = self.store.binding(id).await?.is_some_and(|binding| {
@@ -275,8 +275,13 @@ impl Adapter {
         })
         .await
         .map_err(error)?;
-        let card = build_card(binding, &entry.skills);
-        card.validate_bearer_credential(true).map_err(error)?;
+        let version = attachment
+            .agent_info
+            .as_ref()
+            .and_then(|info| info["version"].as_str())
+            .filter(|version| !version.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let card = build_card(binding, &entry.skills, version)?;
         self.live.write().await.insert(
             binding.id.clone(),
             LiveBinding {
@@ -350,8 +355,12 @@ fn authenticates(headers: &HeaderMap, token: &str) -> bool {
             .is_some_and(|supplied| supplied == token)
 }
 
-fn build_card(binding: &Binding, skills: &[AgentSkill]) -> AgentCard {
-    AgentCard {
+fn build_card(
+    binding: &Binding,
+    skills: &[AgentSkill],
+    version: &str,
+) -> Result<Value, AetherError> {
+    let card = AgentCard {
         name: binding.config.name.clone(),
         description: "ACP agent hosted by its registered deployment".into(),
         supported_interfaces: vec![AgentInterface {
@@ -368,5 +377,15 @@ fn build_card(binding: &Binding, skills: &[AgentSkill]) -> AgentCard {
             json!({"httpAuthSecurityScheme":{"scheme":"bearer"}}),
         )]),
         security_requirements: vec![json!({"schemes":{"bearer":{"list":[]}}})],
+    };
+    card.validate_bearer_credential(true).map_err(error)?;
+    let mut card = serde_json::to_value(card).map_err(error)?;
+    card["version"] = json!(version);
+    card["capabilities"] = json!({});
+    if let Some(skills) = card["skills"].as_array_mut() {
+        for skill in skills {
+            skill["tags"] = json!([]);
+        }
     }
+    Ok(card)
 }

@@ -9,9 +9,26 @@ use tokio::{
     sync::oneshot,
 };
 
+type CardGate = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
 pub struct Proxy {
+    card_gate: CardGate,
     pub dropped: oneshot::Receiver<Value>,
     worker: tokio::task::JoinHandle<()>,
+}
+
+impl Proxy {
+    pub fn delay_next_card(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (fetched, fetched_ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        assert!(self
+            .card_gate
+            .lock()
+            .unwrap()
+            .replace((fetched, wait))
+            .is_none());
+        (fetched_ready, release)
+    }
 }
 
 impl Drop for Proxy {
@@ -24,6 +41,8 @@ pub fn proxy(listener: TcpListener, backend: String, approval: bool) -> Proxy {
     let drop_next = Arc::new(AtomicBool::new(true));
     let (record, dropped) = oneshot::channel();
     let record = Arc::new(std::sync::Mutex::new(Some(record)));
+    let card_gate: CardGate = Arc::default();
+    let incoming_gate = card_gate.clone();
     let worker = tokio::spawn(async move {
         let http = reqwest::Client::new();
         loop {
@@ -32,8 +51,9 @@ pub fn proxy(listener: TcpListener, backend: String, approval: bool) -> Proxy {
             let drop_next = drop_next.clone();
             let http = http.clone();
             let record = record.clone();
+            let gate = incoming_gate.clone();
             tokio::spawn(async move {
-                if let Some(receipt) = forward(stream, &backend, &http, approval, &drop_next)
+                if let Some(receipt) = forward(stream, &backend, &http, approval, &drop_next, gate)
                     .await
                     .unwrap()
                 {
@@ -44,7 +64,11 @@ pub fn proxy(listener: TcpListener, backend: String, approval: bool) -> Proxy {
             });
         }
     });
-    Proxy { dropped, worker }
+    Proxy {
+        dropped,
+        worker,
+        card_gate,
+    }
 }
 
 async fn forward(
@@ -53,9 +77,10 @@ async fn forward(
     http: &reqwest::Client,
     approval: bool,
     drop_next: &AtomicBool,
+    card_gate: CardGate,
 ) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
     let mut buffer = Vec::new();
-    let (header_end, length, mut request) = loop {
+    let (header_end, length, mut request, is_card) = loop {
         if let Some(index) = buffer.windows(4).position(|chunk| chunk == b"\r\n\r\n") {
             let headers = std::str::from_utf8(&buffer[..index])?;
             let mut lines = headers.split("\r\n");
@@ -75,7 +100,12 @@ async fn forward(
                     _ => {}
                 }
             }
-            break (index + 4, length, request);
+            break (
+                index + 4,
+                length,
+                request,
+                path.ends_with("/agent-card.json"),
+            );
         }
         if buffer.len() > 64 * 1024 || socket.read_buf(&mut buffer).await? == 0 {
             return Ok(None);
@@ -99,6 +129,13 @@ async fn forward(
     let upstream = request.send().await?;
     let status = upstream.status();
     let body = upstream.bytes().await?;
+    if is_card && status.is_success() {
+        let gate = card_gate.lock().unwrap().take();
+        if let Some((fetched, release)) = gate {
+            let _ = fetched.send(());
+            let _ = release.await;
+        }
+    }
     if drop_candidate && status.is_success() {
         let response: Value = serde_json::from_slice(&body)?;
         if response["result"]["task"]["id"].is_string() && drop_next.swap(false, Ordering::SeqCst) {

@@ -1,5 +1,5 @@
 use super::{
-    attachment::{AcpError, Attachment, PermissionCallback, PermissionRequest},
+    attachment::{AcpError, Attachment, PermissionCallback, PermissionDelivery, PermissionRequest},
     rpc::status,
     store::{Permission, PermissionState},
 };
@@ -158,7 +158,7 @@ impl Questions {
         attachment: &Attachment,
         id: &str,
         option: &str,
-    ) -> Result<(), AcpError> {
+    ) -> Result<PermissionDelivery, AcpError> {
         let callback = self
             .callbacks
             .remove(id)

@@ -189,3 +189,72 @@ async fn multiplexes_permission_and_rejects_unadvertised_client_methods() {
     };
     assert_eq!(TurnOutput::default().finish(outcome).0, TaskState::Canceled);
 }
+
+#[tokio::test]
+async fn already_completed_prompt_preserves_queued_output_when_a_callback_loses_the_race() {
+    let mut peer = peer("race").await;
+    let attachment = Attachment::connect(&AttachmentConfig {
+        url: peer.url.clone(),
+        bearer: "fixture-attachment".into(),
+    })
+    .await
+    .unwrap();
+    peer.requests.recv().await.unwrap();
+    let defaults = SessionDefaults {
+        cwd: "/agent/workspace".into(),
+        mcp_servers: vec![],
+    };
+    let id = attachment.new_session(&defaults).await.unwrap();
+    peer.requests.recv().await.unwrap();
+    let mut turn = attachment
+        .prompt(&id, prompt_parts(&[Part::text("Review")]).unwrap())
+        .await
+        .unwrap();
+    let prompt = peer.requests.recv().await.unwrap();
+    peer.send
+        .send(
+            json!({"jsonrpc":"2.0","id":9,"method":"session/request_permission",
+        "params":{"sessionId":id,"toolCall":{"toolCallId":"tool","title":"Edit"},
+            "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}}),
+        )
+        .unwrap();
+    let TurnEvent::Permission(permission) = turn.next().await.unwrap() else {
+        panic!("missing permission")
+    };
+    peer.send
+        .send(update(
+            &id,
+            json!({"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":"Preserve this result"}}),
+        ))
+        .unwrap();
+    peer.send.send(stop(&prompt, "end_turn")).unwrap();
+    // This response proves the owner consumed the earlier stop frame.
+    peer.send
+        .send(json!({"jsonrpc":"2.0","id":"barrier","method":"unsupported","params":{}}))
+        .unwrap();
+    assert_eq!(peer.requests.recv().await.unwrap()["id"], "barrier");
+    let TurnEvent::Update(chunk) = turn.next().await.unwrap() else {
+        panic!("missing final text")
+    };
+    assert_eq!(
+        permission
+            .callback
+            .respond(&attachment, Some("allow"))
+            .await
+            .unwrap(),
+        aether_core::acp_adapter::attachment::PermissionDelivery::TurnFinished,
+    );
+    let TurnEvent::Finished(result) = turn.next().await.unwrap() else {
+        panic!("missing terminal result")
+    };
+    let mut output = TurnOutput::default();
+    output.update(chunk);
+    let (state, _, artifacts) = output.finish(result);
+    assert_eq!(state, TaskState::Completed);
+    assert_eq!(
+        artifacts[0].parts[0].text.as_deref(),
+        Some("Preserve this result")
+    );
+    assert!(peer.requests.try_recv().is_err());
+}

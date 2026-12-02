@@ -607,7 +607,7 @@ pub(crate) struct TaskFilter {
     pub context: Option<String>,
     pub state: Option<String>,
     pub updated_after: Option<String>,
-    pub after: i64,
+    pub after: Option<(String, i64)>,
     pub limit: u32,
 }
 
@@ -617,7 +617,7 @@ impl AdapterStore {
         binding: &str,
         principal: &str,
         filter: TaskFilter,
-    ) -> Result<(Vec<Task>, Option<i64>, usize), AetherError> {
+    ) -> Result<(Vec<Task>, Option<(String, i64)>, usize), AetherError> {
         let (binding, principal) = (binding.to_owned(), principal.to_owned());
         self.registry.transaction(move |tx| {
             let scope = "FROM acp_tasks
@@ -630,21 +630,28 @@ impl AdapterStore {
                 params![binding,principal,filter.context,filter.state,filter.updated_after],
                 |row| row.get(0),
             ).map_err(error)?;
+            let timestamp = "json_extract(snapshot,'$.status.timestamp')";
             let mut statement = tx.prepare(&format!(
-                "SELECT rowid,snapshot {scope} AND rowid>?6 ORDER BY rowid LIMIT ?7"
+                "SELECT rowid,snapshot,{timestamp} {scope}
+                 AND (?6 IS NULL OR {timestamp} < ?6 OR ({timestamp} = ?6 AND rowid < ?7))
+                 ORDER BY {timestamp} DESC, rowid DESC LIMIT ?8"
             )).map_err(error)?;
+            let (after_timestamp, after_row) = filter.after.as_ref().map_or(
+                (None, 0), |(timestamp, row)| (Some(timestamp.as_str()), *row)
+            );
             let mut rows = statement.query(params![
-                binding,principal,filter.context,filter.state,filter.updated_after,filter.after,filter.limit+1
+                binding,principal,filter.context,filter.state,filter.updated_after,
+                after_timestamp,after_row,filter.limit+1
             ]).map_err(error)?;
             let mut tasks = Vec::new();
             let mut cursor = None;
-            let mut last = filter.after;
+            let mut last = None;
             while let Some(row) = rows.next().map_err(error)? {
                 if tasks.len() == filter.limit as usize {
-                    cursor = Some(last);
+                    cursor = last;
                     break;
                 }
-                last = row.get(0).map_err(error)?;
+                last = Some((row.get(2).map_err(error)?, row.get(0).map_err(error)?));
                 let snapshot: String = row.get(1).map_err(error)?;
                 tasks.push(decode(&snapshot)?);
             }

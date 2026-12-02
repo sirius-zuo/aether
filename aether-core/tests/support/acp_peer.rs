@@ -32,6 +32,17 @@ pub async fn peer_with_session_barrier(name: &'static str, hold_new: bool) -> Pe
 }
 
 pub fn peer_on(listener: TcpListener, name: &'static str, hold_new: bool) -> Peer {
+    run_peer(listener, name, hold_new, false)
+}
+
+pub async fn peer_with_blocked_callback_read(name: &'static str) -> Peer {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    run_peer(socket.listen(1).unwrap(), name, false, true)
+}
+
+fn run_peer(listener: TcpListener, name: &'static str, hold_new: bool, stop_reading: bool) -> Peer {
     let url = format!("ws://{}/acp", listener.local_addr().unwrap());
     let (observed, requests) = mpsc::unbounded_channel();
     let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
@@ -55,7 +66,14 @@ pub fn peer_on(listener: TcpListener, name: &'static str, hold_new: bool) -> Pee
             let result = tokio::select! {
                 message = outgoing.recv() => {
                     match message {
-                        Some(message) => ws.send(Message::Text(message.to_string())).await,
+                        Some(message) => {
+                            let permission = message["method"] == "session/request_permission";
+                            let sent = ws.send(Message::Text(message.to_string())).await;
+                            if stop_reading && permission && sent.is_ok() {
+                                std::future::pending::<()>().await;
+                            }
+                            sent
+                        },
                         None => break,
                     }
                 }

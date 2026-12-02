@@ -236,3 +236,129 @@ async fn client_disconnect_leaves_the_accepted_turn_running() {
     );
     assert!(peer.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn generated_card_has_all_required_v1_fields() {
+    let peer = peer("acp").await;
+    let host = host(&peer.url).await;
+    let registration = host.register().await;
+    let card: Value = host
+        .client
+        .get(&registration.card_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(card["version"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+    assert_eq!(card["capabilities"], json!({}));
+    assert!(card["skills"][0]["tags"].is_array());
+}
+
+#[tokio::test]
+async fn list_tasks_uses_current_status_order_and_preserves_page_size() {
+    let mut peer = peer("acp").await;
+    let host = host(&peer.url).await;
+    let registration = host.register().await;
+    peer.requests.recv().await.unwrap();
+    let client = A2aClient::new()
+        .with_bearer_for_origin(&registration.endpoint, A2A)
+        .unwrap();
+    let interface = host
+        .registry
+        .resolve(Some("ACP review"), None)
+        .await
+        .unwrap()
+        .interface;
+    let mut tasks = Vec::new();
+    let mut prompts = Vec::new();
+    for index in 0..2 {
+        let request = prompt(&format!("order-{index}"));
+        let SendOutcome::Task(task) = client.send_message(&interface, request).await.unwrap()
+        else {
+            panic!("expected durable task");
+        };
+        peer.requests.recv().await.unwrap();
+        prompts.push(peer.requests.recv().await.unwrap());
+        tasks.push(task);
+    }
+    let list = |params: Value| {
+        host.client
+            .post(&registration.endpoint)
+            .bearer_auth(A2A)
+            .json(&json!({
+                "jsonrpc":"2.0","id":1,"method":"ListTasks","params":params
+            }))
+            .send()
+    };
+    let before: Value = list(json!({"pageSize":10}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before["result"]["tasks"][0]["id"], tasks[1].id);
+    // Finish the first-created task last: status order differs from creation order.
+    for index in [1, 0] {
+        let prompt = &prompts[index];
+        let session = prompt["params"]["sessionId"].as_str().unwrap();
+        peer.send
+            .send(update(
+                session,
+                json!({"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"Result"}}),
+            ))
+            .unwrap();
+        peer.send.send(stop(prompt, "end_turn")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if client
+                    .get_task(&interface, &tasks[index].id, None)
+                    .await
+                    .unwrap()
+                    .status
+                    .state
+                    == TaskState::Completed
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let full: Value = list(json!({"pageSize":10}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full["result"]["pageSize"], 10);
+    assert_eq!(full["result"]["tasks"][0]["id"], tasks[0].id);
+    assert!(full["result"]["tasks"][0].get("artifacts").is_none());
+    let first: Value = list(json!({"pageSize":1}))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paged: Value = list(
+        json!({"pageSize":1,"pageToken":first["result"]["nextPageToken"],"includeArtifacts":true}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(paged["result"]["tasks"][0]["id"], tasks[1].id);
+    assert_eq!(paged["result"]["totalSize"], 2);
+    assert_eq!(paged["result"]["nextPageToken"], "");
+    assert_eq!(
+        paged["result"]["tasks"][0]["artifacts"][0]["parts"][0]["text"],
+        "Result"
+    );
+}

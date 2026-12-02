@@ -1,6 +1,6 @@
 use super::{
     approval::{Answer, Questions},
-    attachment::{AcpError, TurnEvent},
+    attachment::{AcpError, PermissionDelivery, TurnEvent},
     registration::{Adapter, LiveBinding, RegisterInstance},
     store::{is_terminal, Acceptance, Binding, PermissionState, StoredTask, TaskFilter},
     turn::{prompt_parts, PromptPart, TurnOutput},
@@ -394,14 +394,25 @@ async fn list(
     if !(1..=100).contains(&limit) {
         return Err(RpcError::invalid("pageSize must be between 1 and 100"));
     }
-    let after = match params.page_token.as_deref() {
-        None | Some("") => 0,
-        Some(token) => token
-            .parse::<i64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .ok_or_else(|| RpcError::invalid("invalid pageToken"))?,
-    };
+    let after = params
+        .page_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            let (row, timestamp) = token
+                .split_once(':')
+                .ok_or_else(|| RpcError::invalid("invalid pageToken"))?;
+            let row = row
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or_else(|| RpcError::invalid("invalid pageToken"))?;
+            if chrono::DateTime::parse_from_rfc3339(timestamp).is_err() {
+                return Err(RpcError::invalid("invalid pageToken"));
+            }
+            Ok((timestamp.to_owned(), row))
+        })
+        .transpose()?;
     if params
         .status_timestamp_after
         .as_deref()
@@ -409,7 +420,7 @@ async fn list(
     {
         return Err(RpcError::invalid("invalid statusTimestampAfter"));
     }
-    let (mut tasks, cursor, total) = adapter
+    let (tasks, cursor, total) = adapter
         .store
         .list_tasks(
             &binding.id,
@@ -426,16 +437,22 @@ async fn list(
         )
         .await
         .map_err(RpcError::internal)?;
-    for task in &mut tasks {
-        trim_history(task, params.history_length);
-        if !params.include_artifacts {
-            task.artifacts.clear();
-        }
-    }
-    Ok(
-        json!({"tasks":tasks,"nextPageToken":cursor.map(|id| id.to_string()).unwrap_or_default(),
-        "totalSize":total,"pageSize":tasks.len()}),
-    )
+    let tasks: Vec<_> = tasks
+        .into_iter()
+        .map(|task| {
+            let mut task = json!(with_history(task, params.history_length));
+            if !params.include_artifacts {
+                if let Some(fields) = task.as_object_mut() {
+                    fields.remove("artifacts");
+                }
+            }
+            task
+        })
+        .collect();
+    let next = cursor
+        .map(|(timestamp, row)| format!("{row}:{timestamp}"))
+        .unwrap_or_default();
+    Ok(json!({"tasks":tasks,"nextPageToken":next,"totalSize":total,"pageSize":limit}))
 }
 
 fn with_history(mut task: Task, length: Option<usize>) -> Task {
@@ -748,9 +765,18 @@ async fn drive(
                         questions.records = claimed;
                         revision += 1;
                         adapter.notify();
-                        questions.signal(&live.attachment, &answer.request_id, &answer.option_id).await?;
-                        questions.records[index].state = PermissionState::Answered;
-                        questions.publish(&mut task, live.permission_timeout_secs);
+                        match questions.signal(&live.attachment, &answer.request_id, &answer.option_id).await? {
+                            PermissionDelivery::Written => {
+                                questions.records[index].state = PermissionState::Answered;
+                                questions.publish(&mut task, live.permission_timeout_secs);
+                            }
+                            PermissionDelivery::TurnFinished => {
+                                // The connection already queued the real terminal event.
+                                // Keep the unsent decision for audit and consume that event.
+                                questions.records[index].state = PermissionState::Closed;
+                                questions.close_open();
+                            }
+                        }
                         if !save(adapter, binding, principal, revision, task.clone(), questions.records.clone()).await? { return Ok(()); }
                         revision += 1;
                     }
