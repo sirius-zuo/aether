@@ -638,10 +638,10 @@ async fn loss_after_claim_keeps_uncertain_decision_and_does_not_replay() {
     peer.requests.recv().await.unwrap();
     let prompt = peer.requests.recv().await.unwrap();
     let mut question = ask(prompt["params"]["sessionId"].as_str().unwrap());
-    // The fixture's small socket receive window and paused reader block this
-    // callback before the sender can confirm writing the WebSocket frame.
-    let option = "x".repeat(1_400_000);
-    question["params"]["options"][0]["optionId"] = json!(option);
+    // The peer stops reading after this request and advertises a small receive
+    // window. Echo a large RPC ID so the callback cannot fit in the sender's
+    // socket buffer on CI, while keeping the persisted question and answer small.
+    question["id"] = json!("x".repeat(7 * 1024 * 1024));
     peer.send.send(question).unwrap();
     let id = task["id"].as_str().unwrap();
     let question = wait_state(
@@ -652,8 +652,7 @@ async fn loss_after_claim_keeps_uncertain_decision_and_does_not_replay() {
     )
     .await;
     let request = &question["status"]["message"]["parts"][0]["data"]["requestId"];
-    let mut decision = answer(&task, request);
-    decision["message"]["parts"][0]["data"]["optionId"] = json!(option);
+    let decision = answer(&task, request);
     let accepted = rpc(&host, &binding.endpoint, "SendMessage", decision.clone()).await;
     assert_eq!(accepted["result"]["task"]["id"], task["id"]);
     let store =
