@@ -26,6 +26,13 @@ pub fn make_registry_router(registry: CardRegistry, _poll_interval_secs: u64) ->
         .with_state(registry)
 }
 
+pub fn make_registry_router_with_adapter(
+    registry: CardRegistry,
+    adapter: crate::acp_adapter::registration::Adapter,
+) -> Router {
+    make_registry_router(registry, 0).merge(crate::acp_adapter::rpc::routes(adapter))
+}
+
 async fn register_agent(
     State(registry): State<CardRegistry>,
     headers: HeaderMap,

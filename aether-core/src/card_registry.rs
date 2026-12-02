@@ -1,4 +1,5 @@
 use crate::a2a_client::{AgentCard, AgentInterface, ResolvedAgent};
+use crate::acp_adapter::store::{load_binding, Binding, BindingState};
 use crate::error::AetherError;
 use chrono::Utc;
 use reqwest::{redirect::Policy, Client, Url};
@@ -264,12 +265,53 @@ impl RegistryStore {
         &self,
         canonical_url: String,
         resolved: ResolvedAgent,
-        destination: DestinationConfig,
+        mut destination: DestinationConfig,
+        activating: Option<Binding>,
     ) -> Result<Registration, AetherError> {
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn.transaction().map_err(registry_error)?;
+        self.transaction(move |tx| {
+            let binding_id: Option<String> = tx.query_row(
+                "SELECT id FROM acp_bindings WHERE endpoint=?1 OR
+                    substr(endpoint, 1, length(endpoint) - 3) || 'agent-card.json' = ?2",
+                params![resolved.interface.url, canonical_url], |row| row.get(0),
+            ).optional().map_err(registry_error)?;
+            let owned = binding_id.as_deref().map(|id| load_binding(tx, id))
+                .transpose()?.flatten();
+            if let Some(binding) = &owned {
+                let can_activate = activating.as_ref().is_some_and(|expected| {
+                    expected.id == binding.id && expected.generation == binding.generation
+                        && binding.state == BindingState::Pending
+                });
+                if (binding.state != BindingState::Active && !can_activate)
+                    || canonical_url != binding.card_url()
+                    || resolved.interface.url != binding.endpoint
+                    || resolved.card.name != binding.config.name
+                {
+                    return Err(registry_error("generated card does not match a live binding"));
+                }
+                let conflict: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM registrations WHERE name=?1
+                        AND canonical_card_url<>?2 AND eligible=1)",
+                    params![resolved.card.name, canonical_url], |row| row.get(0),
+                ).map_err(registry_error)?;
+                if conflict {
+                    return Err(registry_error("workflow-facing name is already registered"));
+                }
+                resolved.card.validate_bearer_credential(!binding.config.credential_ref.is_empty())
+                    .map_err(registry_error)?;
+                destination.credential_ref = Some(binding.config.credential_ref.clone());
+                destination.replay_same_message_id = false;
+            } else {
+                if activating.is_some() {
+                    return Err(registry_error("generated binding is missing"));
+                }
+                let conflict: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM acp_bindings WHERE name=?1 AND state='active')",
+                    [&resolved.card.name], |row| row.get(0),
+                ).map_err(registry_error)?;
+                if conflict {
+                    return Err(registry_error("workflow-facing name belongs to an ACP binding"));
+                }
+            }
             let now = Utc::now().to_rfc3339();
             let existing: Option<(String, String)> = tx
                 .query_row(
@@ -332,8 +374,14 @@ impl RegistryStore {
                 )
                 .map_err(registry_error)?;
             }
-            tx.commit().map_err(registry_error)?;
-            conn.query_row(
+            if let Some(binding) = owned {
+                tx.execute(
+                    "UPDATE acp_bindings SET state='active',registration_id=?1
+                     WHERE id=?2 AND generation=?3",
+                    params![current_id, binding.id, binding.generation],
+                ).map_err(registry_error)?;
+            }
+            tx.query_row(
                 "SELECT registration_id, canonical_card_url, card_snapshot, selected_interface,
                         credential_ref, replay_same_message_id, eligible, registered_at,
                         refreshed_at, last_refresh_error
@@ -342,9 +390,7 @@ impl RegistryStore {
                 row_registration,
             )
             .map_err(registry_error)
-        })
-        .await
-        .map_err(registry_error)?
+        }).await
     }
 
     async fn record_refresh_failure(
@@ -442,6 +488,7 @@ impl CardRegistry {
         self.fetch_and_save(
             canonical_url,
             existing.as_ref().map(|r| r.registration_id.as_str()),
+            None,
         )
         .await
     }
@@ -450,7 +497,30 @@ impl CardRegistry {
         let existing = self.store.inspect(registration_id).await?.ok_or_else(|| {
             registry_error(format!("registration {registration_id} was not found"))
         })?;
-        self.fetch_and_save(existing.card_url.clone(), Some(registration_id))
+        self.fetch_and_save(existing.card_url.clone(), Some(registration_id), None)
+            .await
+    }
+
+    pub(crate) fn store(&self) -> RegistryStore {
+        self.store.clone()
+    }
+
+    pub(crate) fn public_origin(&self, value: &str) -> Result<String, AetherError> {
+        let canonical = self.validate_url(value)?;
+        let url = Url::parse(&canonical).map_err(registry_error)?;
+        if url.path() != "/" || url.query().is_some() {
+            return Err(registry_error(
+                "adapter public address must be an HTTP(S) origin",
+            ));
+        }
+        Ok(url.origin().ascii_serialization())
+    }
+
+    pub(crate) async fn activate_binding(
+        &self,
+        binding: &Binding,
+    ) -> Result<Registration, AetherError> {
+        self.fetch_and_save(binding.card_url(), None, Some(binding.clone()))
             .await
     }
 
@@ -458,6 +528,7 @@ impl CardRegistry {
         &self,
         card_url: String,
         registration_id: Option<&str>,
+        activating: Option<Binding>,
     ) -> Result<Registration, AetherError> {
         let result = async {
             let response = self
@@ -508,7 +579,7 @@ impl CardRegistry {
                     replay_same_message_id: false,
                 });
             self.store
-                .save_snapshot(card_url.clone(), resolved, destination)
+                .save_snapshot(card_url.clone(), resolved, destination, activating)
                 .await
         }
         .await;

@@ -1,0 +1,607 @@
+use super::{
+    attachment::{AcpError, TurnEvent},
+    registration::{Adapter, LiveBinding, RegisterInstance},
+    store::{is_terminal, Binding, StoredTask, TaskFilter},
+    turn::{prompt_parts, PromptPart, TurnOutput},
+};
+use crate::{AetherError, Message, Part, SendMessageRequest, Task, TaskState, TaskStatus};
+use axum::{
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Utc;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+pub(super) type Control = mpsc::Sender<TurnCommand>;
+
+pub(super) enum TurnCommand {
+    Cancel(oneshot::Sender<Result<(), String>>),
+}
+
+pub(crate) fn routes(adapter: Adapter) -> Router {
+    Router::new()
+        .route("/registry/acp-instances", post(register))
+        .route("/adapted/:binding/agent-card.json", get(card))
+        .route("/adapted/:binding/a2a", post(rpc))
+        .with_state(adapter)
+}
+
+async fn register(
+    State(adapter): State<Adapter>,
+    headers: HeaderMap,
+    Json(request): Json<RegisterInstance>,
+) -> Response {
+    if !adapter.manage(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match tokio::spawn(async move { adapter.register(request).await }).await {
+        Ok(Ok(registration)) => (StatusCode::OK, Json(registration)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":error.to_string()})),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn card(State(adapter): State<Adapter>, Path(binding): Path<String>) -> Response {
+    match adapter.card(&binding).await {
+        Ok(Some(card)) => Json(card).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    jsonrpc: String,
+    id: Value,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+struct RpcError {
+    code: i32,
+    message: String,
+}
+
+impl RpcError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(-32602, message)
+    }
+
+    fn not_found() -> Self {
+        Self::new(-32001, "Task not found")
+    }
+
+    fn internal(error: AetherError) -> Self {
+        tracing::error!(%error, "adapter task persistence failed");
+        Self::new(-32603, "adapter task persistence failed")
+    }
+}
+
+#[derive(Deserialize)]
+struct SendParams {
+    message: Message,
+    #[serde(default)]
+    configuration: SendConfig,
+    tenant: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SendConfig {
+    #[serde(default)]
+    return_immediately: bool,
+    history_length: Option<usize>,
+    accepted_output_modes: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskParams {
+    id: String,
+    history_length: Option<usize>,
+    tenant: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListParams {
+    context_id: Option<String>,
+    status: Option<TaskState>,
+    page_size: Option<u32>,
+    page_token: Option<String>,
+    history_length: Option<usize>,
+    status_timestamp_after: Option<String>,
+    #[serde(default)]
+    include_artifacts: bool,
+    tenant: Option<String>,
+}
+
+async fn rpc(
+    State(adapter): State<Adapter>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let binding = match adapter.store.binding(&id).await {
+        Ok(Some(binding)) => binding,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let Some(principal) = adapter.principal(&binding, &headers) else {
+        return (StatusCode::UNAUTHORIZED, [("www-authenticate", "Bearer")]).into_response();
+    };
+    let json: Value = match serde_json::from_slice(&bytes) {
+        Ok(json) => json,
+        Err(_) => return response(Value::Null, Err(RpcError::new(-32700, "Parse error"))),
+    };
+    let call: RpcRequest = match serde_json::from_value(json) {
+        Ok(call) if valid_call(&call) => call,
+        _ => return response(Value::Null, Err(RpcError::new(-32600, "Invalid Request"))),
+    };
+    if headers.get("a2a-version").is_some_and(|v| v != "1.0") {
+        return response(
+            call.id,
+            Err(RpcError::new(-32009, "unsupported A2A version")),
+        );
+    }
+    let result = dispatch(&adapter, &binding, &principal, &call.method, call.params).await;
+    response(call.id, result)
+}
+
+fn valid_call(call: &RpcRequest) -> bool {
+    call.jsonrpc == "2.0" && (call.id.is_string() || call.id.is_number() || call.id.is_null())
+}
+
+fn response(id: Value, result: Result<Value, RpcError>) -> Response {
+    Json(match result {
+        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Err(error) => {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":error.code,"message":error.message}})
+        }
+    })
+    .into_response()
+}
+
+fn decode<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|err| RpcError::invalid(err.to_string()))
+}
+
+fn tenant(value: Option<&str>) -> Result<(), RpcError> {
+    if value.is_some_and(|value| !value.is_empty()) {
+        return Err(RpcError::invalid(
+            "tenant is not supported by this endpoint",
+        ));
+    }
+    Ok(())
+}
+
+async fn dispatch(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    match method {
+        "SendMessage" => send(adapter, binding, principal, decode(params)?).await,
+        "GetTask" => {
+            let params: TaskParams = decode(params)?;
+            tenant(params.tenant.as_deref())?;
+            let stored = lookup(adapter, binding, principal, &params.id).await?;
+            Ok(json!(with_history(stored.task, params.history_length)))
+        }
+        "ListTasks" => list(adapter, binding, principal, decode(params)?).await,
+        "CancelTask" => {
+            let params: TaskParams = decode(params)?;
+            tenant(params.tenant.as_deref())?;
+            let task = cancel(adapter, binding, principal, &params.id).await?;
+            Ok(json!(task))
+        }
+        _ => Err(RpcError::new(-32601, "Method not found")),
+    }
+}
+
+async fn send(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    params: SendParams,
+) -> Result<Value, RpcError> {
+    tenant(params.tenant.as_deref())?;
+    if params
+        .configuration
+        .accepted_output_modes
+        .as_ref()
+        .is_some_and(|modes| !modes.is_empty() && !modes.iter().any(|mode| mode == "text/plain"))
+    {
+        return Err(RpcError::new(-32005, "task returns text/plain"));
+    }
+    if params.message.role != "ROLE_USER" {
+        return Err(RpcError::invalid("expected a user message"));
+    }
+    let parts = prompt_parts(&params.message.parts)
+        .map_err(|error| RpcError::invalid(error.to_string()))?;
+    let request = SendMessageRequest::new(params.message);
+    // Hand off acceptance and worker creation together so a client disconnect
+    // cannot orphan a durable receipt between those two steps.
+    let owner = adapter.clone();
+    let owner_binding = binding.clone();
+    let caller = principal.to_owned();
+    let accepted = tokio::spawn(async move {
+        let accepted = owner
+            .store
+            .accept_message(&owner_binding.id, &caller, &request)
+            .await
+            .map_err(|error| RpcError::invalid(error.to_string()))?;
+        if accepted.is_new {
+            let (control, commands) = mpsc::channel(16);
+            let id = accepted.task.task.id.clone();
+            owner.controls.lock().await.insert(id.clone(), control);
+            let stored = accepted.task.clone();
+            tokio::spawn(async move {
+                run_task(&owner, &owner_binding, &caller, stored, parts, commands).await;
+                owner.controls.lock().await.remove(&id);
+            });
+        }
+        Ok::<_, RpcError>(accepted)
+    })
+    .await
+    .map_err(|_| RpcError::new(-32603, "task owner stopped"))??;
+    let task = if params.configuration.return_immediately {
+        accepted.task.task
+    } else {
+        wait(adapter, binding, principal, &accepted.task.task.id, None).await?
+    };
+    Ok(json!({"task":with_history(task, params.configuration.history_length)}))
+}
+
+async fn list(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    params: ListParams,
+) -> Result<Value, RpcError> {
+    tenant(params.tenant.as_deref())?;
+    let limit = params.page_size.unwrap_or(50);
+    if !(1..=100).contains(&limit) {
+        return Err(RpcError::invalid("pageSize must be between 1 and 100"));
+    }
+    let after = match params.page_token.as_deref() {
+        None | Some("") => 0,
+        Some(token) => token
+            .parse::<i64>()
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| RpcError::invalid("invalid pageToken"))?,
+    };
+    if params
+        .status_timestamp_after
+        .as_deref()
+        .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_err())
+    {
+        return Err(RpcError::invalid("invalid statusTimestampAfter"));
+    }
+    let (mut tasks, cursor, total) = adapter
+        .store
+        .list_tasks(
+            &binding.id,
+            principal,
+            TaskFilter {
+                context: params.context_id,
+                state: params
+                    .status
+                    .map(|state| json!(state).as_str().unwrap_or_default().to_owned()),
+                updated_after: params.status_timestamp_after,
+                after,
+                limit,
+            },
+        )
+        .await
+        .map_err(RpcError::internal)?;
+    for task in &mut tasks {
+        trim_history(task, params.history_length);
+        if !params.include_artifacts {
+            task.artifacts.clear();
+        }
+    }
+    Ok(
+        json!({"tasks":tasks,"nextPageToken":cursor.map(|id| id.to_string()).unwrap_or_default(),
+        "totalSize":total,"pageSize":tasks.len()}),
+    )
+}
+
+fn with_history(mut task: Task, length: Option<usize>) -> Task {
+    trim_history(&mut task, length);
+    task
+}
+
+fn trim_history(task: &mut Task, length: Option<usize>) {
+    if let Some(length) = length {
+        let skip = task.history.len().saturating_sub(length);
+        task.history.drain(..skip);
+    }
+}
+
+async fn lookup(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    id: &str,
+) -> Result<StoredTask, RpcError> {
+    adapter
+        .store
+        .get_task(&binding.id, principal, id)
+        .await
+        .map_err(RpcError::internal)?
+        .ok_or_else(RpcError::not_found)
+}
+
+async fn wait(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    id: &str,
+    after: Option<i64>,
+) -> Result<Task, RpcError> {
+    let mut revisions = adapter.revision.subscribe();
+    loop {
+        let stored = lookup(adapter, binding, principal, id).await?;
+        let state = stored.task.status.state;
+        if is_terminal(state)
+            || state == TaskState::AuthRequired
+            || (state == TaskState::InputRequired
+                && after.is_none_or(|revision| stored.revision > revision))
+        {
+            return Ok(stored.task);
+        }
+        revisions
+            .changed()
+            .await
+            .map_err(|_| RpcError::new(-32603, "adapter stopped"))?;
+    }
+}
+
+async fn cancel(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    id: &str,
+) -> Result<Task, RpcError> {
+    loop {
+        let mut stored = lookup(adapter, binding, principal, id).await?;
+        if is_terminal(stored.task.status.state)
+            || stored.task.status.state == TaskState::AuthRequired
+        {
+            return Err(RpcError::new(-32002, "task is no longer cancelable"));
+        }
+        if !stored.dispatched {
+            status(&mut stored.task, TaskState::Canceled, None);
+            if adapter
+                .store
+                .transition_task(
+                    &binding.id,
+                    principal,
+                    stored.revision,
+                    stored.task.clone(),
+                    stored.permissions,
+                )
+                .await
+                .map_err(RpcError::internal)?
+            {
+                adapter.notify();
+                return Ok(stored.task);
+            }
+            continue;
+        }
+        let control = adapter
+            .controls
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RpcError::new(-32002, "task has no live turn"))?;
+        let (reply, done) = oneshot::channel();
+        control
+            .send(TurnCommand::Cancel(reply))
+            .await
+            .map_err(|_| RpcError::new(-32002, "task has no live turn"))?;
+        done.await
+            .map_err(|_| RpcError::new(-32002, "task has no live turn"))?
+            .map_err(|error| RpcError::new(-32002, error))?;
+        // Wait for the confirmed outcome, even if the previous state contained
+        // an input request.
+        let mut wake = adapter.revision.subscribe();
+        loop {
+            let stored = lookup(adapter, binding, principal, id).await?;
+            if is_terminal(stored.task.status.state)
+                || stored.task.status.state == TaskState::AuthRequired
+            {
+                return Ok(stored.task);
+            }
+            wake.changed()
+                .await
+                .map_err(|_| RpcError::new(-32603, "adapter stopped"))?;
+        }
+    }
+}
+
+async fn run_task(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    stored: StoredTask,
+    parts: Vec<PromptPart>,
+    commands: mpsc::Receiver<TurnCommand>,
+) {
+    let id = stored.task.id.clone();
+    let live = adapter.live.read().await.get(&binding.id).cloned();
+    let result = match live {
+        Some(live) => drive(adapter, binding, principal, &stored, parts, commands, live).await,
+        None => Err(AcpError::Transport("binding has no live attachment".into())),
+    };
+    if let Err(error) = result {
+        let Ok(current) = lookup(adapter, binding, principal, &id).await else {
+            return;
+        };
+        let (state, diagnostic, _) = TurnOutput::default().finish(Err(error));
+        let mut task = current.task;
+        status(&mut task, state, diagnostic.map(Part::text));
+        let _ = save(
+            adapter,
+            binding,
+            principal,
+            current.revision,
+            task,
+            current.permissions,
+        )
+        .await;
+    }
+}
+
+async fn drive(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    stored: &StoredTask,
+    parts: Vec<PromptPart>,
+    mut commands: mpsc::Receiver<TurnCommand>,
+    live: LiveBinding,
+) -> Result<(), AcpError> {
+    let mut task = stored.task.clone();
+    let session = match &stored.session_id {
+        Some(session) => session.clone(),
+        None => {
+            let session = live
+                .attachment
+                .new_session(&live.defaults)
+                .await
+                .map_err(|error| {
+                    if error.is_auth_required() {
+                        error
+                    } else {
+                        AcpError::Protocol(format!("could not establish ACP session: {error}"))
+                    }
+                })?;
+            adapter
+                .store
+                .attach_session(&binding.id, principal, &task.context_id, &session)
+                .await
+                .map_err(persistence)?;
+            session
+        }
+    };
+    if !adapter
+        .store
+        .claim_dispatch(&binding.id, principal, &task.id, stored.revision)
+        .await
+        .map_err(persistence)?
+    {
+        return Ok(());
+    }
+    let mut revision = stored.revision + 1;
+    status(&mut task, TaskState::Working, None);
+    if !save(adapter, binding, principal, revision, task.clone(), vec![]).await? {
+        return Ok(());
+    }
+    revision += 1;
+    let mut turn = live.attachment.prompt(&session, parts).await?;
+    let mut output = TurnOutput::default();
+    let mut cancel_until = None;
+    loop {
+        let result = tokio::select! {
+            event = turn.next() => match event {
+                Some(TurnEvent::Update(update)) => {
+                    if let Some(progress) = output.update(update) {
+                        status(&mut task, TaskState::Working, Some(Part::data(progress)));
+                    }
+                    task.artifacts = output.artifacts(false);
+                    if !save(adapter, binding, principal, revision, task.clone(), vec![]).await? { return Ok(()); }
+                    revision += 1;
+                    continue;
+                }
+                Some(TurnEvent::Permission(request)) => {
+                    request.callback.respond(&live.attachment, None).await?;
+                    continue;
+                }
+                Some(TurnEvent::Finished(result)) => result,
+                None => Err(AcpError::Transport("turn ended before its outcome was reported".into())),
+            },
+            Some(TurnCommand::Cancel(reply)) = commands.recv() => {
+                let result = turn.cancel().await;
+                let _ = reply.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+                if result.is_ok() && cancel_until.is_none() {
+                    cancel_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+                }
+                continue;
+            },
+            _ = async { if let Some(deadline) = cancel_until {
+                tokio::time::sleep_until(deadline).await;
+            } else { std::future::pending::<()>().await; } } => {
+                live.attachment.close().await;
+                Err(AcpError::Transport("cancellation timed out; workspace effects are uncertain".into()))
+            },
+        };
+        let (state, diagnostic, artifacts) = output.finish(result);
+        task.artifacts = artifacts;
+        status(&mut task, state, diagnostic.map(Part::text));
+        save(adapter, binding, principal, revision, task, vec![]).await?;
+        return Ok(());
+    }
+}
+
+pub(super) async fn save(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    revision: i64,
+    task: Task,
+    permissions: Vec<super::store::Permission>,
+) -> Result<bool, AcpError> {
+    let changed = adapter
+        .store
+        .transition_task(&binding.id, principal, revision, task, permissions)
+        .await
+        .map_err(persistence)?;
+    if changed {
+        adapter.notify();
+    }
+    Ok(changed)
+}
+
+pub(super) fn status(task: &mut Task, state: TaskState, part: Option<Part>) {
+    task.status = TaskStatus {
+        state,
+        timestamp: Some(Utc::now().to_rfc3339()),
+        message: part.map(|part| Message {
+            message_id: Uuid::new_v4().to_string(),
+            role: "ROLE_AGENT".into(),
+            parts: vec![part],
+            task_id: Some(task.id.clone()),
+            context_id: Some(task.context_id.clone()),
+            metadata: None,
+        }),
+    };
+}
+
+fn persistence(error: AetherError) -> AcpError {
+    AcpError::Protocol(error.to_string())
+}

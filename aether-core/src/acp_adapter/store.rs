@@ -23,6 +23,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS acp_live_instance ON acp_bindings(owner, insta
     WHERE state IN ('pending', 'active');
 CREATE UNIQUE INDEX IF NOT EXISTS acp_live_name ON acp_bindings(name)
     WHERE state IN ('pending', 'active');
+CREATE UNIQUE INDEX IF NOT EXISTS acp_live_attachment
+    ON acp_bindings(json_extract(config, '$.attachment_ref'))
+    WHERE state IN ('pending', 'active');
 CREATE TABLE IF NOT EXISTS acp_contexts (
     binding_id TEXT NOT NULL REFERENCES acp_bindings(id),
     principal TEXT NOT NULL,
@@ -115,6 +118,14 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn card_url(&self) -> String {
+        format!(
+            "{}/adapted/{}/agent-card.json",
+            self.config.public_origin.trim_end_matches('/'),
+            self.id
+        )
+    }
+
     pub fn with_state(&self, state: BindingState) -> Self {
         Self {
             state,
@@ -165,6 +176,13 @@ pub struct AdapterStore {
 impl AdapterStore {
     pub fn new(registry: RegistryStore) -> Self {
         Self { registry }
+    }
+
+    pub async fn binding(&self, id: &str) -> Result<Option<Binding>, AetherError> {
+        let id = id.to_owned();
+        self.registry
+            .transaction(move |tx| load_binding(tx, &id))
+            .await
     }
 
     pub async fn reserve_binding(&self, config: BindingDraft) -> Result<Binding, AetherError> {
@@ -579,5 +597,56 @@ fn decode<T: DeserializeOwned>(value: &str) -> Result<T, AetherError> {
 pub(crate) fn error(message: impl std::fmt::Display) -> AetherError {
     AetherError::RegistryError {
         message: message.to_string(),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TaskFilter {
+    pub context: Option<String>,
+    pub state: Option<String>,
+    pub updated_after: Option<String>,
+    pub after: i64,
+    pub limit: u32,
+}
+
+impl AdapterStore {
+    pub(crate) async fn list_tasks(
+        &self,
+        binding: &str,
+        principal: &str,
+        filter: TaskFilter,
+    ) -> Result<(Vec<Task>, Option<i64>, usize), AetherError> {
+        let (binding, principal) = (binding.to_owned(), principal.to_owned());
+        self.registry.transaction(move |tx| {
+            let scope = "FROM acp_tasks
+                WHERE binding_id=?1 AND principal=?2
+                  AND (?3 IS NULL OR context_id=?3)
+                  AND (?4 IS NULL OR json_extract(snapshot,'$.status.state')=?4)
+                  AND (?5 IS NULL OR julianday(json_extract(snapshot,'$.status.timestamp'))>=julianday(?5))";
+            let count = tx.query_row(
+                &format!("SELECT COUNT(*) {scope}"),
+                params![binding,principal,filter.context,filter.state,filter.updated_after],
+                |row| row.get(0),
+            ).map_err(error)?;
+            let mut statement = tx.prepare(&format!(
+                "SELECT rowid,snapshot {scope} AND rowid>?6 ORDER BY rowid LIMIT ?7"
+            )).map_err(error)?;
+            let mut rows = statement.query(params![
+                binding,principal,filter.context,filter.state,filter.updated_after,filter.after,filter.limit+1
+            ]).map_err(error)?;
+            let mut tasks = Vec::new();
+            let mut cursor = None;
+            let mut last = filter.after;
+            while let Some(row) = rows.next().map_err(error)? {
+                if tasks.len() == filter.limit as usize {
+                    cursor = Some(last);
+                    break;
+                }
+                last = row.get(0).map_err(error)?;
+                let snapshot: String = row.get(1).map_err(error)?;
+                tasks.push(decode(&snapshot)?);
+            }
+            Ok((tasks, cursor, count))
+        }).await
     }
 }
