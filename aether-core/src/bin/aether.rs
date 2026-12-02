@@ -1,6 +1,7 @@
+use aether_core::acp_adapter::registration::Adapter;
 use aether_core::card_registry::{CardRegistry, DestinationConfig, RegistryPolicy, RegistryStore};
 use aether_core::health_poller::HealthPoller;
-use aether_core::registry_server::make_registry_router;
+use aether_core::registry_server::{make_registry_router, make_registry_router_with_adapter};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -53,9 +54,6 @@ async fn main() {
         },
     );
 
-    HealthPoller::new(registry.clone(), Duration::from_secs(poll_interval_secs)).start();
-
-    let app = make_registry_router(registry, poll_interval_secs);
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
         .await
         .unwrap_or_else(|e| {
@@ -63,6 +61,20 @@ async fn main() {
             std::process::exit(1);
         });
 
+    let app = match Adapter::from_env(registry.clone()).unwrap_or_else(|error| {
+        eprintln!("Failed to configure ACP adapter: {error}");
+        std::process::exit(2);
+    }) {
+        Some(adapter) => {
+            adapter.recover_owner().await.unwrap_or_else(|error| {
+                eprintln!("Failed to fence prior ACP owner: {error}");
+                std::process::exit(2);
+            });
+            make_registry_router_with_adapter(registry.clone(), adapter)
+        }
+        None => make_registry_router(registry.clone(), poll_interval_secs),
+    };
+    HealthPoller::new(registry, Duration::from_secs(poll_interval_secs)).start();
     eprintln!("Aether registry listening on port {}", port);
     axum::serve(listener, app).await.unwrap();
 }

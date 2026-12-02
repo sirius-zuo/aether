@@ -1541,6 +1541,24 @@ impl Orchestrator {
             .get_task(&attempt.target.interface, task_id, None)
             .await
             .map_err(|e| InvocationError::Unknown(e.to_string()))?;
+        if gate.outbox_state == Some(crate::OutboxState::Pending) {
+            let terminal = match remote.status.state {
+                TaskState::Completed => Some(task_output(&remote)),
+                TaskState::Failed | TaskState::Canceled | TaskState::Rejected => Some(Err(
+                    format!("remote task ended in {:?}", remote.status.state),
+                )),
+                _ => None,
+            };
+            if let Some(terminal) = terminal {
+                return self
+                    .execution_store
+                    .obsolete_unsent_decision(key, driver, &remote, terminal)
+                    .await
+                    .map_err(|error| InvocationError::Failed(error.to_string()))?
+                    .map(InvocationResult::Completed)
+                    .map_err(InvocationError::Failed);
+            }
+        }
         if remote.status.state == TaskState::InputRequired {
             let current_request = gate_from_task(&remote, &attempt.attempt_id, None)
                 .map_err(InvocationError::Failed)?;

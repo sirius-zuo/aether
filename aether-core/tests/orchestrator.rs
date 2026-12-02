@@ -51,7 +51,14 @@ where
                  Json(request): Json<Value>| async move {
                     let id = request.get("id").cloned().unwrap_or(Value::Null);
                     let result = handler(request);
-                    Json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                    if result.is_null() {
+                        return axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::GATEWAY_TIMEOUT,
+                        );
+                    }
+                    axum::response::IntoResponse::into_response(Json(
+                        json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    ))
                 },
             ),
         )
@@ -809,4 +816,161 @@ async fn a2a_recovery_reconciles_planner_task_at_its_saved_endpoint() {
     );
     assert_eq!(polls.load(Ordering::SeqCst), 2);
     assert!(restarted.pending_requests(id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_before_unsent_decision() {
+    use aether_core::OutboxState;
+    for (completed, sent_state) in [
+        (false, OutboxState::Pending),
+        (true, OutboxState::Pending),
+        (true, OutboxState::PossiblySent),
+        (true, OutboxState::DeliveryUnknown),
+    ] {
+        let dag = json!({"nodes":[
+            {"id":"gate","capability":"gate","depends_on":[]},
+            {"id":"consume","capability":"consume","depends_on":["gate"]}
+        ]});
+        let planner = agent("planner", vec!["plan"], move |_| {
+            json!({"message":{"messageId":"p","role":"ROLE_AGENT","parts":[{"data":dag}]}})
+        }).await;
+        let terminal = Arc::new(AtomicBool::new(false));
+        let ended = terminal.clone();
+        let timeout = Arc::new(AtomicBool::new(false));
+        let time_out = timeout.clone();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let send_count = sends.clone();
+        let worker = agent("gate", vec!["gate"], move |request| {
+            if request["method"] == "SendMessage" {
+                send_count.fetch_add(1, Ordering::SeqCst);
+                json!({"task":{"id":"work","contextId":"ctx","status":{"state":"TASK_STATE_SUBMITTED"}}})
+            } else if time_out.load(Ordering::SeqCst) {
+                Value::Null
+            } else if !ended.load(Ordering::SeqCst) {
+                json!({"id":"work","contextId":"ctx","status":{"state":"TASK_STATE_INPUT_REQUIRED",
+                    "message":{"messageId":"question-1","role":"ROLE_AGENT","parts":[{"text":"Proceed?"}]}}})
+            } else if completed {
+                json!({"id":"work","contextId":"ctx","status":{"state":"TASK_STATE_COMPLETED"},
+                    "artifacts":[{"parts":[{"data":{"answer":42}}]}]})
+            } else {
+                json!({"id":"work","contextId":"ctx","status":{"state":"TASK_STATE_FAILED"}})
+            }
+        }).await;
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let consume_calls = consumed.clone();
+        let consumer = agent("consumer", vec!["consume"], move |_| {
+            consume_calls.fetch_add(1, Ordering::SeqCst);
+            json!({"message":{"messageId":"consumed","role":"ROLE_AGENT","parts":[{"text":"done"}]}})
+        }).await;
+        let (registry, exec) = stores();
+        register(&registry, &planner).await;
+        register(&registry, &worker).await;
+        register(&registry, &consumer).await;
+        let orchestrator = Orchestrator::new(registry, exec.clone());
+        let workflow_id = uuid::Uuid::new_v4();
+        let wid = workflow_id.to_string();
+        assert!(matches!(
+            orchestrator.submit_with_id(workflow_id, json!(null)).await,
+            Outcome::Suspended { .. }
+        ));
+        let gate = orchestrator
+            .pending_requests(workflow_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let key = gate.request.key.clone();
+        terminal.store(true, Ordering::SeqCst);
+        let decision = gate
+            .request
+            .build_decision(
+                &aether_core::GateDecisionInput::Text {
+                    text: "continue".into(),
+                },
+                "work",
+                "ctx",
+            )
+            .unwrap();
+        exec.record_decision(key.clone(), decision.clone())
+            .await
+            .unwrap();
+
+        if sent_state != OutboxState::Pending {
+            let now = chrono::Utc::now();
+            assert!(exec
+                .claim_execution(
+                    &wid,
+                    "interrupted-driver",
+                    &now.to_rfc3339(),
+                    &(now + chrono::Duration::seconds(10)).to_rfc3339()
+                )
+                .await
+                .unwrap());
+            exec.mark_decision_potentially_sent(&key, "interrupted-driver")
+                .await
+                .unwrap();
+            if sent_state == OutboxState::DeliveryUnknown {
+                exec.mark_decision_delivery_unknown(&key, "interrupted-driver")
+                    .await
+                    .unwrap();
+            }
+            exec.release_execution(&wid, "interrupted-driver")
+                .await
+                .unwrap();
+        } else {
+            timeout.store(true, Ordering::SeqCst);
+            let outcome = orchestrator.recover(workflow_id).await;
+            assert!(matches!(outcome, Outcome::Failed { .. }));
+            assert_eq!(exec.list_pending_outbox(&wid).await.unwrap().len(), 1);
+            assert_eq!(
+                exec.load_gate(&key).await.unwrap().unwrap().outbox_state,
+                Some(OutboxState::Pending)
+            );
+            assert_eq!(
+                exec.load_attempt(&key.attempt_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .delivery_state,
+                aether_core::DeliveryState::Accepted
+            );
+            timeout.store(false, Ordering::SeqCst);
+        }
+
+        for _ in 0..2 {
+            let outcome = orchestrator.recover(workflow_id).await;
+            if completed {
+                assert!(
+                    matches!(outcome, Outcome::Success(ref value) if value["consume"] == "done"),
+                    "{outcome:?}"
+                );
+            } else {
+                assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+            }
+            let audit = exec.load_gate(&key).await.unwrap().unwrap();
+            assert_eq!(audit.decision, Some(decision.clone()));
+            let expected = if sent_state == OutboxState::Pending {
+                OutboxState::Obsolete
+            } else {
+                OutboxState::Accepted
+            };
+            assert_eq!(audit.outbox_state, Some(expected));
+            assert!(orchestrator
+                .pending_requests(workflow_id)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(
+                exec.list_pending_outbox(&wid).await.unwrap().is_empty(),
+                "unsent decision remained queued"
+            );
+            let attempt = exec.load_attempt(&key.attempt_id).await.unwrap().unwrap();
+            assert_eq!(attempt.delivery_state, aether_core::DeliveryState::Terminal);
+            assert_eq!(attempt.output, completed.then(|| json!({"answer":42})));
+            if !completed {
+                assert_eq!(attempt.last_remote_state.as_deref(), Some("Failed"));
+            }
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert_eq!(consumed.load(Ordering::SeqCst), usize::from(completed));
+    }
 }

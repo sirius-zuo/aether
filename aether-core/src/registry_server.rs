@@ -26,6 +26,15 @@ pub fn make_registry_router(registry: CardRegistry, _poll_interval_secs: u64) ->
         .with_state(registry)
 }
 
+pub fn make_registry_router_with_adapter(
+    registry: CardRegistry,
+    adapter: crate::acp_adapter::registration::Adapter,
+) -> Router {
+    make_registry_router(registry, 0)
+        .merge(crate::acp_adapter::rpc::routes(adapter.clone()))
+        .layer(axum::Extension(adapter))
+}
+
 async fn register_agent(
     State(registry): State<CardRegistry>,
     headers: HeaderMap,
@@ -81,6 +90,7 @@ async fn refresh_agent(
 
 async fn deregister_agent(
     State(registry): State<CardRegistry>,
+    adapter: Option<axum::Extension<crate::acp_adapter::registration::Adapter>>,
     headers: HeaderMap,
     Path(registration_id): Path<String>,
 ) -> Response {
@@ -88,7 +98,14 @@ async fn deregister_agent(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     match registry.deregister(&registration_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            if let Some(axum::Extension(adapter)) = adapter {
+                if let Err(error) = adapter.close_retired_registration(&registration_id).await {
+                    tracing::error!(%error, "could not close retired attachment");
+                }
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => registry_error(error),
     }
