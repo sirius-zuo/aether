@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, codex/aether-acp-adapter]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aether
+    steps:
+      - name: Check out Aether
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: aether
+          persist-credentials: false
+      - name: Check out AgentVerse
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: sirius-zuo/agentverse
+          ref: 61eddf99646c80e225765c947127df1b73d6e4c5
+          path: agentverse
+          persist-credentials: false
+      - name: Select the repository Rust toolchain
+        run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
