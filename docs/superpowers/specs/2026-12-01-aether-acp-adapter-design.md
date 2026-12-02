@@ -2,30 +2,21 @@
 
 **Phase 2 · Proposed design for review · December 1, 2026**
 
-A workflow author should be able to assign a node to Codex by name or skill, pass it the previous node’s output, answer a permission request in Aether, and use its result in the next node. The workflow author should use the same DAG and approval model they use with an A2A agent today. The translation belongs to Aether. AgentVerse participates as an ordinary A2A peer whenever a workflow selects it.
+A workflow author should be able to assign a node to Codex by name, pass it the previous node’s output, answer a permission request in Aether, and use its result in the next node. The workflow author should use the same DAG and approval model they use with an A2A agent today. The translation belongs to Aether. AgentVerse participates as an ordinary A2A peer whenever a workflow selects it.
 
 ## Registering an ACP-compatible agent
 
-**Proposal.** Extend the existing Aether management operation `POST /registry/agents` so an authorized operator or deployment app can submit either the existing `card_url` form or an ACP target description. For a native A2A agent, its card supplies endpoint and skill metadata. For an ACP agent, the deployment supplies a connection reference and declares the workflow skills the target offers. The ACP handshake can verify protocol version, implementation identity when provided, and capabilities such as session loading. It cannot establish that the deployment offers a particular Aether workflow skill. [ACP initialization](https://agentclientprotocol.com/protocol/v1/initialization)
+**Registration answers two questions.** Which agent can a workflow address, and how can the adapter reach its protocol interface? For a native A2A agent the existing registration accepts a card URL. Aether reads the agent’s identity, endpoint and any advertised skills from the card. For an adapted ACP agent, the proposed registration associates a workflow-visible identity with a communication reference. An authorized deployment app can submit that association just as an operator can.
 
-For example, a deployment configures `team-codex` as a named connection that can open ACP streams to `codex-acp` for the intended workspace. That reference resolves in the owning Aether runtime. It can refer to a preconfigured connector reaching a workspace host. Registering a target then takes one request. The JSON below is a proposed extension of the API.
+For example, a workflow can address `payments-codex` once its deployment has provided a reference to its ACP interface. The following illustrates the information needed. The representation of the reference remains a design choice.
 
 ```json
-{
-  "acp": {
-    "key": "payments-codex",
-    "name": "Payments Codex",
-    "connection_ref": "team-codex",
-    "skills": [
-      {"id": "code-review", "name": "Code review", "description": "Review proposed changes to the payments project."}
-    ]
-  }
-}
+{"acp":{"name":"payments-codex","connection_ref":"team-codex"}}
 ```
 
-Aether authorizes the management caller to use that reference. The runtime resolves it and performs ACP initialization before making the registration eligible. This check sends no prompt and creates no coding task. The registry stores a stable registration ID, the supplied name and skills, a versioned reference to the connection configuration, and the validated capability snapshot. The translator supplies its supported text and JSON input modes and its output modes. Repeating registration for the same deployment and key refreshes the entry. A failed update reports the diagnostic and preserves the last validated configuration. A later DAG can select `code-review` or pin `Payments Codex` through the normal resolver.
+A DAG that names `payments-codex` resolves that registration directly. Skill metadata matters only when a workflow asks Aether to choose an agent by skill. Index advertised skill metadata when available. A target that provides none is still selectable by name and is ineligible for a skill-only match. The ACP initialization handshake negotiates protocol features such as session loading. Those features do not establish a workflow skill such as code review. [ACP initialization](https://agentclientprotocol.com/protocol/v1/initialization)
 
-If we select in-process dispatch, that registration is sufficient. If we select hosted HTTP dispatch, Aether additionally materializes an Agent Card and JSON-RPC route for the same registration and returns the card URL. Both choices use one management call. The ACP agent has no Aether-specific registration code. Registry permission alone does not grant the caller the ability to install an executable or supply arbitrary process arguments.
+The registry stores the agent identity and communication reference. Launch commands, installation, hosts, and process supervision belong to the agent’s deployment. The translator can initialize the protocol connection when it needs to communicate. In the hosted HTTP option, the adapter would additionally publish the Agent Card and route for that registration. Both dispatch options support registration without a caller-supplied list of skills.
 
 ## One placement decision
 
@@ -43,7 +34,7 @@ Package the translator as a Rust module in the Aether project. Both options belo
 
 ```mermaid
 flowchart LR
-    W["Aether workflow engine"] -->|"A2A task operations"| T["Target selected by name or skill"]
+    W["Aether workflow engine"] -->|"A2A task operations"| T["Resolved workflow target"]
     T -->|"HTTP JSON-RPC"| N["Native A2A agent"]
     T --> B["A2A-to-ACP translator in Aether"]
     B <-->|"Configured ACP connection"| C["codex-acp"]
@@ -53,7 +44,7 @@ flowchart LR
 
 The diagram shows logical calls. It makes no assumption about which machine runs Codex. The translator needs a bidirectional ACP connection and session settings, including a working directory meaningful to the agent. The deployment supplies the connection and the agent-side workspace. For example, a deployment can supply stdio streams connected to a pinned `codex-acp` on a workspace host. `codex-acp` drives `codex app-server`. Agent installation, choice of host, credentials, and process supervision are deployment choices. The DAG carries instructions and data. Workspace paths or executable names in a prompt confer no authority to select a connection.
 
-ACP v1 standardizes stdio and allows custom transports. A hostname or HTTP URL alone does not establish a compatible ACP connection. For the first Codex integration, provide a configured stdio connection, negotiate ACP v1 capabilities, and record the effective target and workspace reference on the session. The deployment may provide these streams through a fixed connector command; its arguments and credentials are operator-controlled. Only advertise client capabilities that the connector and deployment can actually honor. [ACP transports](https://agentclientprotocol.com/protocol/v1/transports) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup) · [Codex ACP](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/readme-dev.md)
+ACP v1 standardizes stdio and allows custom transports. A hostname or HTTP URL alone does not establish a compatible ACP connection. For the first Codex integration, provide a configured stdio connection, negotiate ACP v1 capabilities, and record the effective target and workspace reference on the session. Only advertise client capabilities that the connector and deployment can actually honor. [ACP transports](https://agentclientprotocol.com/protocol/v1/transports) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup) · [Codex ACP](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/readme-dev.md)
 
 ## Task and session contract
 
@@ -66,7 +57,7 @@ ACP v1 standardizes stdio and allows custom transports. A hostname or HTTP URL a
 
 **Accept and run.** Resolve a configured target once per attempt. In one transaction record the initial message receipt and task before dispatch, and return the task ID and context ID promptly to Aether. Persist the dispatch claim before issuing the ACP prompt. Use one active turn per ACP session. Reject a new prompt for a busy session while continuing to accept its approvals and cancellations. Multiple contexts may proceed independently subject to the deployment’s workspace policy. Scope lookups by caller and target. A repeated message ID with identical content resolves to the same task. Reject reuse with different content.
 
-**Translate data.** For the initial Codex skill, accept `text/plain` and `application/json` input. Preserve the order of parts and serialize structured inputs as JSON for the ACP prompt. Keep tool progress separate from the result. Persist the final agent response as a text artifact before marking the task completed. An A2A downstream worker can consume that text directly. A diff can be returned as content when the agent produces one. A path in a status update does not transfer a file or grant a downstream worker access to the checkout. [Aether dispatch and output handling](2026-12-01-a2a-orchestration-design.md#dispatch-data-and-state)
+**Translate data.** For the Codex example, accept `text/plain` and `application/json` input. Preserve the order of parts and serialize structured inputs as JSON for the ACP prompt. Keep tool progress separate from the result. Persist the final agent response as a text artifact before marking the task completed. An A2A downstream worker can consume that text directly. A diff can be returned as content when the agent produces one. A path in a status update does not transfer a file or grant a downstream worker access to the checkout. [Aether dispatch and output handling](2026-12-01-a2a-orchestration-design.md#dispatch-data-and-state)
 
 ## Human approval, cancellation and completion
 
@@ -95,6 +86,7 @@ After loss of an active connection or a cancellation timeout, record the task as
 
 ## Verification after implementation
 
+- Register an ACP target with only its name and communication reference. Resolve it by name and verify that a skill-only lookup does not select it without matching metadata.
 - Run a DAG through a real `codex-acp` and `codex app-server`. Dispatch text and JSON, complete the task, and consume its artifact in a native A2A node.
 - Deliver two permission requests during one turn. Replay the first answer after the second is visible. Verify the exact options received by Codex and that the second question remains open.
 - Test dashboard reconnection, the loss of the process owning the ACP connection, and App Server death separately. Verify the advertised task state, the gate visible to the human, and whether the original callback is still answerable.
