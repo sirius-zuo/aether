@@ -1,50 +1,29 @@
 # A2A-to-ACP translation in Aether
 
-**Phase 2 · Proposed design for review · December 1, 2026**
+**Phase 2 · Proposed design for review · December 2, 2026**
 
 A workflow author should be able to assign a node to Codex by name, pass it the previous node’s output, answer a permission request in Aether, and use its result in the next node. The workflow author should use the same DAG and approval model they use with an A2A agent today. The translation belongs to Aether. AgentVerse participates as an ordinary A2A peer whenever a workflow selects it.
 
-## Registering an ACP-compatible agent
+## Registration and instance identity
 
-**Registration answers two questions.** Which agent can a workflow address, and how can the adapter reach its protocol interface? For a native A2A agent the existing registration accepts a card URL. Aether reads the agent’s identity, endpoint and any advertised skills from the card. For an adapted ACP agent, the proposed registration associates a workflow-visible identity with a communication reference. An authorized deployment app can submit that association just as an operator can.
-
-For example, a workflow can address `payments-codex` once its deployment has provided a reference to its ACP interface. The following illustrates the information needed. The representation of the reference remains a design choice.
-
-```json
-{"acp":{"name":"payments-codex","connection_ref":"team-codex"}}
-```
-
-A DAG that names `payments-codex` resolves that registration directly. Skill metadata matters only when a workflow asks Aether to choose an agent by skill. Index advertised skill metadata when available. A target that provides none is still selectable by name and is ineligible for a skill-only match. The ACP initialization handshake negotiates protocol features such as session loading. Those features do not establish a workflow skill such as code review. [ACP initialization](https://agentclientprotocol.com/protocol/v1/initialization)
-
-The registry stores the agent identity and communication reference. Launch commands, installation, hosts, and process supervision belong to the agent’s deployment. The translator can initialize the protocol connection when it needs to communicate. In the hosted HTTP option, the adapter would additionally publish the Agent Card and route for that registration. Both dispatch options support registration without a caller-supplied list of skills.
-
-## One placement decision
-
-Package the translator as a Rust module in the Aether project. Both options below ship with Aether and use the same A2A-to-ACP translation. They differ in what the A2A contract means for an adapted target.
-
-| | In-process A2A operations (recommended) | A2A HTTP route hosted by Aether |
-|---|---|---|
-| Registration result | Aether indexes the submitted ACP target alongside registrations fetched from Agent Card URLs. | Aether also publishes a card URL and JSON-RPC route on the same registration. |
-| Dispatch | The orchestrator calls the existing A2A operations and uses the same message, task, and artifact types. A Rust interface selects the HTTP client for a native A2A endpoint or the translator for an adapted target. | The existing A2A client calls the advertised route over HTTP. The route validates caller identity and passes the operation to the translator. |
-| Cost | Registry and attempt snapshots must represent an adapted target without an HTTP URL. This is an internal binding to A2A semantics. | Retains actual A2A wire interoperability and URL discovery. Requires authentication, a reachable listener and an advertised origin, including for an otherwise stdio-only deployment. |
-
-**Recommendation for review.** Aether is the sole intended consumer, so prefer the in-process binding if the registry entry described above meets the discovery requirement. If every target must have a fetchable Agent Card and a real A2A JSON-RPC endpoint, choose the hosted route. Native A2A agents retain operator- or application-supplied Agent Card URLs under either choice. Phase 1’s registry currently requires a card URL and a compatible HTTP endpoint. [Phase 1 registration](2026-12-01-a2a-orchestration-design.md#protocol-and-registration) · [Registry implementation](../../../aether-core/src/card_registry.rs)
-
-## Boundaries and the Codex example
+**Agreed scope.** Register an existing ACP instance. The adapter may open new ACP sessions on that instance. The app or operator running the instance retains ownership of its process. Aether dispatches through a regular A2A endpoint for the entire lifetime of every task. AgentVerse needs no changes.
 
 ```mermaid
 flowchart LR
-    W["Aether workflow engine"] -->|"A2A task operations"| T["Resolved workflow target"]
-    T -->|"HTTP JSON-RPC"| N["Native A2A agent"]
-    T --> B["A2A-to-ACP translator in Aether"]
-    B <-->|"Configured ACP connection"| C["codex-acp"]
-    C <-->|"Codex App Server protocol"| S["codex app-server"]
-    H["Human in Aether"] <-->|"Permission and decision"| W
+    O["Operator or app"] -->|"Register existing ACP instance"| B["Aether adapter"]
+    B -->|"Generated Agent Card URL"| R["Regular A2A registry"]
+    R -->|"Resolve name or skill"| W["Aether workflow engine"]
+    W -->|"A2A JSON-RPC"| E["Adapter endpoint for instance A"]
+    E <-->|"Bound ACP connection"| C["Existing codex-acp A"]
+    C <-->|"Codex App Server protocol"| S["Codex App Server A"]
 ```
 
-The diagram shows logical calls. It makes no assumption about which machine runs Codex. The translator needs a bidirectional ACP connection and session settings, including a working directory meaningful to the agent. The deployment supplies the connection and the agent-side workspace. For example, a deployment can supply stdio streams connected to a pinned `codex-acp` on a workspace host. `codex-acp` drives `codex app-server`. Agent installation, choice of host, credentials, and process supervision are deployment choices. The DAG carries instructions and data. Workspace paths or executable names in a prompt confer no authority to select a connection.
+1. An authorized operator or deployment app submits an instance identity and a reference to a bidirectional channel for that instance. The adapter validates the caller and attaches through the deployment’s supported transport. Negotiate ACP version and capabilities on a fresh client connection. Live session traffic requires an unambiguous owner for ACP requests and callbacks. A PID, executable name or reusable launch command is insufficient. Stock `codex-acp` uses stdio, so the app owning those pipes must provide a usable channel or handoff. A network transport is suitable only when it reaches the named instance; some SDK servers create a new agent per connection. [ACP transports](https://agentclientprotocol.com/protocol/v1/transports) · [Python SDK web transports](https://agentclientprotocol.github.io/python-sdk/web-transport/) · [Codex ACP](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/README.md)
+2. The adapter allocates a stable binding ID scoped to the registering principal and instance. It publishes a fetchable Agent Card and A2A 1.0 JSON-RPC route for that ID on Aether’s existing HTTP service. For example, Codex A and Codex B receive different card and endpoint URLs even if they have identical skills. Require distinct workflow-facing names when instances must be individually selectable by name, since Aether resolves a pinned agent by its card name. The card advertises the adapter’s URL, supported media types, and authentication. The proposed Codex profile can advertise a general coding skill and allow an app to supply more specific descriptions. The ACP handshake describes protocol features. It cannot attest that a deployment offers a workflow skill such as code review. [A2A Serve card builder](https://github.com/a2aproject/a2a-serve/blob/v0.1.0/internal/agentcard/agentcard.go#L83-L99)
+3. Pass the generated URL to the normal register-or-refresh path. Publish eligibility only after the instance binding, card and route are usable. If validation fails, leave no selectable entry. Retrying registration for the same instance reuses its binding; a replacement instance receives a new identity. The workflow engine and dashboard use the registered card and the ordinary A2A client. The registry HTTP service is a proposed host for the routes and already has a listener; no additional service deployment is required. [Registry host](../../../aether-core/src/bin/aether.rs) · [Card registration](../../../aether-core/src/card_registry.rs)
+4. Card refresh must reflect ACP availability. Aether’s existing poller refreshes cards and a successful refresh restores eligibility. For a disconnected instance, the adapter rejects new submissions immediately and returns a temporary failure on card refresh until the same instance is reachable. Existing task reads use their pinned A2A endpoint and remain available from stored state. A new connection whose peer identity cannot be established requires explicit registration. Never bind an old task to a replacement at the same address. [Aether health polling](../../../aether-core/src/health_poller.rs)
 
-ACP v1 standardizes stdio and allows custom transports. A hostname or HTTP URL alone does not establish a compatible ACP connection. For the first Codex integration, provide a configured stdio connection, negotiate ACP v1 capabilities, and record the effective target and workspace reference on the session. Only advertise client capabilities that the connector and deployment can actually honor. [ACP transports](https://agentclientprotocol.com/protocol/v1/transports) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup) · [Codex ACP](https://github.com/agentclientprotocol/codex-acp/blob/v2.12.1/readme-dev.md)
+**Attachment detail still to validate.** ACP v1 does not supply a generic way to attach to another client’s stdio pipes or prove process identity across reconnects. The Codex integration needs one documented host-side attachment mechanism with instance identity and disconnect semantics. Until that mechanism proves reconnection to the same instance, treat a lost connection as unavailable and require explicit re-registration. This constraint concerns attachment; normal task execution still uses the existing agent and standard ACP sessions.
 
 ## Task and session contract
 
@@ -70,7 +49,7 @@ ACP v1 standardizes stdio and allows custom transports. A hostname or HTTP URL a
 
 Keep the translated task records logically separate from workflow attempts, even when both use Aether’s database. Persist the caller and target, context/session association, task state and diagnostics, artifacts, current approval and choices, decision status, and message receipts. Pin the target configuration identity for an in-flight task. Runtime callbacks and ACP request handles remain in memory. Receipts must survive at least as long as their tasks are addressable.
 
-**Live owner.** For each adapted target, designate one Aether runtime instance to own its ACP connections. Record and fence that ownership in the shared store. Dashboard, MCP and recovery processes can read task snapshots and record commands or decisions in the durable outbox. Only the active owner can consume a command for its connection, deliver an ACP reply, or commit that connection’s state transitions. For an in-process binding this requires the owner to drain submissions, cancellations and decisions recorded by other entry points; a shared database alone cannot deliver a callback. A dashboard restart or a second Aether process starting does not invalidate a healthy owner’s tasks. On owner loss, fence its generation before performing recovery; a replacement cannot recreate another process’s callbacks.
+**Live owner.** The Aether process hosting the adapter’s HTTP routes owns the ACP connection. Dashboard and MCP callers send all task operations through the pinned A2A endpoint, including decisions submitted after a restart. Only the connection owner can deliver a permission response. Persist owner generation and task transitions so recovery cannot race old callbacks. A dashboard restart leaves a live owner’s tasks intact. Loss of the adapter process invalidates live callbacks even when the external ACP instance survives.
 
 | Event | Required behavior |
 |---|---|
@@ -84,12 +63,29 @@ Use one attempt and disable fallback for a mutation-capable Codex node by defaul
 
 After loss of an active connection or a cancellation timeout, record the task as failed with uncertain effects and hold further mutation-capable turns for that target/workspace unless termination was confirmed. Record the hold independently of task status. An authorized operator clears it explicitly after verifying the old turn has stopped or replacing the workspace with an isolated one. Clearing a hold cannot reopen the task or authorize a prior permission.
 
+## Lifecycle behavior at the A2A endpoint
+
+| Aether operation or observation | Adapter responsibility |
+|---|---|
+| First `SendMessage` without a context | Reserve the task and receipt, return promptly for `returnImmediately`, then issue `session/new` and `session/prompt` on the bound instance. Use the attachment’s agent-side absolute working directory and MCP server list (empty by default) for session setup. Give a second independent context its own session on that same instance. |
+| New task in a known context | Use its existing session. Serialize turns per session. A reply to an open approval addresses the original task and callback. Scope task and context access to the authenticated principal and binding. |
+| `GetTask` while working | Materialize ACP `session/update` events into a durable A2A task snapshot. Reads report progress and accumulated artifacts without issuing another prompt. Aether polls. Only advertise optional streaming or push delivery when implemented. Caller-scoped `ListTasks` reads these same records. |
+| Permission, clarification or authentication | Map a real ACP permission callback to a typed gate. A model ending a normal turn with a question is an ordinary reply. Use a clarification gate only when the protocol or an explicitly supported extension supplies a resumable question. An A2A credential failure is an authentication error; if the ACP peer requires login, report the credential condition without presenting it as tool approval. |
+| Filesystem and terminal callbacks | Negotiate only client capabilities the deployment can honor in the agent’s workspace. In particular, an agent-side path does not imply read/write access on the Aether host. Unsupported operations receive a protocol error; the agent determines whether it can continue. |
+| ACP turn ends | On `end_turn`, commit the response artifact with `COMPLETED`. A confirmed `cancelled` maps to `CANCELED`. For a refusal, resource limit, or execution failure, propose `FAILED` with the specific stop reason and any partial output. A tool failure by itself need not terminate the turn. Only a completed task advances the DAG. |
+| Duplicate, late, or crossed messages | Deduplicate by caller, binding and message ID. Match decisions by task, context and request ID. If cancellation wins before dispatch, atomically mark the task cancelled and suppress the prompt. A terminal task returns the A2A not-cancelable outcome. For a dispatched prompt, route `CancelTask` only to the task’s active session turn and fence its terminal transition so a late cancellation cannot stop the next task on that session. |
+| Deregistration and cleanup | Retire the binding before removing it from discovery. Reject fresh submissions at its pinned endpoint, including new turns in old contexts. Honor existing message receipts. Fence concurrent refreshes so they cannot re-enable retirement. Retain the pinned endpoint for reads, decisions and cancellation of accepted tasks until they settle and their recovery window expires. Release adapter-owned session/channel resources according to the attachment contract. The external owner retains the running instance. |
+
+The stable A2A operations and the ACP events have different lifetimes. In particular, ACP v1 cancellation is a notification; confirmation arrives on the original prompt. Session loading can restore conversation history but cannot recreate an outstanding permission callback. [Aether client operations](../../../aether-core/src/a2a_client.rs) · [A2A specification](https://a2a-protocol.org/v1.0.0/specification/) · [ACP prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn) · [ACP session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+
 ## Verification after implementation
 
-- Register an ACP target with only its name and communication reference. Resolve it by name and verify that a skill-only lookup does not select it without matching metadata.
+- Register two already-running Codex instances, one manually and one through an app. Resolve each by its distinct card name and verify each generated endpoint targets its original instance. Start two independent contexts on A and verify two sessions on A, no traffic on B and no new agent process. Continue one context and verify its original session.
+- With a pending task, deregister its instance. Verify new dispatch stops, the original task remains addressable for cancellation, and the app still owns the instance. Disconnect an instance and verify card refresh cannot restore eligibility for a dead connection.
+- Exercise Aether’s unmodified A2A client against the generated endpoint. Verify caller isolation, working snapshots, token-limit failure with partial output, and refusal of unadvertised client capabilities.
 - Run a DAG through a real `codex-acp` and `codex app-server`. Dispatch text and JSON, complete the task, and consume its artifact in a native A2A node.
 - Deliver two permission requests during one turn. Replay the first answer after the second is visible. Verify the exact options received by Codex and that the second question remains open.
 - Test dashboard reconnection, the loss of the process owning the ACP connection, and App Server death separately. Verify the advertised task state, the gate visible to the human, and whether the original callback is still answerable.
 - Inject cancellation and acknowledgment loss at the prompt and decision boundaries. Count actual prompt submissions and permission replies, and verify mutation-capable tasks never restart automatically after uncertain execution.
 
-The Go SDK’s ACP executor is a reference for session serialization and task mapping. A2A Serve and a2acode supply examples of permission correlation and stdio tests. The proposed Aether integration can reuse those patterns without adding a second service or a Go runtime dependency. [Go executor](https://pkg.go.dev/github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp) · [A2A Serve approvals](https://a2aproject.github.io/a2a-serve/reference/approval-messages/) · [a2acode stdio tests](https://github.com/kanywst/a2acode/blob/v0.9.2/tests/test_live_acp.py)
+**Evidence and remaining verification.** The Go SDK’s ACP executor documents a specific race: a worker can die while waiting for approval, and the host must persist the terminal update or the A2A task stays parked until the next reply. a2acode’s stdio tests demonstrate follow-up turns, permission round trips, diffs and session loading against a fake ACP worker. Its different-context test explicitly expects a new process; our same-instance acceptance test must expect a new session on the original process. Aether already has native A2A tests for changed approval requests, uncertain sends and recovery at pinned endpoints. Exercise these outcomes through the generated endpoint and compare what Aether observes. This is source and protocol evidence; attachment, recovery and end-to-end parity with live Codex still need execution after implementation. [Go executor abandonment hook](https://pkg.go.dev/github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp#Config) · [a2acode stdio tests](https://github.com/kanywst/a2acode/blob/v0.9.2/tests/test_live_acp.py) · [Aether A2A integration cases](../../../aether-core/tests/orchestrator.rs)
