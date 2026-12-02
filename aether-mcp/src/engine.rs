@@ -12,28 +12,31 @@ pub struct McpEngine {
 
 impl McpEngine {
     pub fn new(orchestrator: Orchestrator) -> Self {
-        Self {
-            orchestrator,
-            jobs: JobStore::new(),
-        }
+        let jobs = JobStore::new(orchestrator.execution_store().clone());
+        Self { orchestrator, jobs }
     }
 
     /// Spawn the orchestrator run in the background; return the `workflow_id`
-    /// immediately. The same id keys the job, drives the run, and tags every
-    /// `SupervisorEvent` the run emits, so the poll handle is the workflow id.
-    pub fn submit_goal(&self, goal: serde_json::Value) -> uuid::Uuid {
-        let id = self.jobs.create();
+    /// immediately. The workflow row is durable before dispatch begins, and the
+    /// same id keys its execution record and the client-facing poll handle.
+    pub async fn submit_goal(
+        &self,
+        goal: serde_json::Value,
+    ) -> Result<uuid::Uuid, aether_core::AetherError> {
+        let id = uuid::Uuid::new_v4();
+        self.orchestrator.accept_goal(id, goal).await?;
         let orchestrator = self.orchestrator.clone();
-        let jobs = self.jobs.clone();
         tokio::spawn(async move {
-            let outcome = orchestrator.submit_with_id(id, goal).await;
-            jobs.complete(id, outcome);
+            let _ = orchestrator.drive_accepted(id).await;
         });
-        id
+        Ok(id)
     }
 
-    pub fn get_result(&self, id: uuid::Uuid) -> Option<crate::job::JobState> {
-        self.jobs.get(&id)
+    pub async fn get_result(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<Option<crate::job::JobState>, aether_core::AetherError> {
+        self.jobs.get(&id).await
     }
 
     pub async fn list_capabilities(&self) -> Result<Vec<String>, aether_core::AetherError> {

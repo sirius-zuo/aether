@@ -10,12 +10,13 @@ pub const EXEMPLAR_DAG: &str = r#"{ "nodes": [
   { "id": "synth", "capability": "synthesize", "depends_on": ["pros", "cons", "cost"], "instruction": "Weigh the three analyses and give a clear recommendation." }
 ] }"#;
 
-/// Planner system prompt — embeds the capability catalog, the required diamond
-/// shape, and the exemplar DAG.
+/// Planner system prompt — embeds this application's DAG schema, capability
+/// catalog, required diamond shape, and exemplar DAG. Aether validates the
+/// returned JSON data before it dispatches any worker.
 pub fn planner_prompt() -> String {
     format!(
-        "You are a planning agent for the Aether orchestrator. You receive a decision \
-         question and must output a workflow DAG as JSON.\n\n\
+        "You are an A2A planning agent for the Aether orchestrator. You receive a decision \
+         question and must return this application's workflow DAG as valid JSON data.\n\n\
          Available capabilities (use EXACTLY these strings): gather_context, analyze_pros, \
          analyze_cons, assess_cost, synthesize.\n\n\
          Required shape — a diamond:\n\

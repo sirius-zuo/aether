@@ -2,10 +2,11 @@
 
 use std::net::SocketAddr;
 
+use aether_core::card_registry::{CardRegistry, DestinationConfig, RegistryPolicy, RegistryStore};
 use aether_core::orchestrator::Orchestrator;
-use aether_core::registry_store::RegistryStore;
 use aether_mcp::engine::McpEngine;
 use aether_mcp::{http, stdio};
+use std::collections::HashSet;
 
 #[tokio::main]
 async fn main() {
@@ -31,19 +32,53 @@ async fn main() {
     let exec_db_path =
         std::env::var("AETHER_EXEC_DB_PATH").unwrap_or_else(|_| "aether-executions.db".to_string());
     let store = RegistryStore::open(&db_path).expect("open registry store");
+    let allowed_origins = std::env::var("AETHER_ALLOWED_CARD_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    let destinations = std::env::var("AETHER_DESTINATION_CONFIG_JSON")
+        .ok()
+        .map(|json| serde_json::from_str::<Vec<DestinationConfig>>(&json))
+        .transpose()
+        .expect("parse AETHER_DESTINATION_CONFIG_JSON")
+        .unwrap_or_default();
+    let registry = CardRegistry::new(
+        store,
+        RegistryPolicy {
+            allowed_origins,
+            allow_loopback_http: std::env::var("AETHER_ALLOW_LOOPBACK_HTTP")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            destinations,
+            failure_threshold: std::env::var("AETHER_CARD_FAILURE_THRESHOLD")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(3),
+            management_token: std::env::var("AETHER_REGISTRY_TOKEN").ok(),
+        },
+    );
     let execution_store =
         aether_core::ExecutionStore::open(&exec_db_path).expect("open execution store");
-    let engine = McpEngine::new(Orchestrator::new(store, execution_store));
+    let orchestrator = Orchestrator::new(registry, execution_store)
+        .with_env_credentials()
+        .expect("load AETHER_CREDENTIALS_JSON");
+    let engine = McpEngine::new(orchestrator);
 
     // Operator subcommand: `aether-mcp expire-gates` runs one gate sweep and exits.
     if std::env::args().nth(1).as_deref() == Some("expire-gates") {
         match engine.expire_gates().await {
             Ok(pairs) => {
-                println!("{}", serde_json::json!({
-                    "expired": pairs.iter()
-                        .map(|(w, n)| serde_json::json!({ "workflow_id": w, "node_id": n }))
-                        .collect::<Vec<_>>()
-                }));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "expired": pairs.iter()
+                            .map(|(w, n)| serde_json::json!({ "workflow_id": w, "node_id": n }))
+                            .collect::<Vec<_>>()
+                    })
+                );
                 return;
             }
             Err(e) => {

@@ -1,7 +1,7 @@
 //! DAG JSON schema — the planner contract.
 //!
-//! A planner agent returns a `DagSpec` as its Envelope result payload. Any agent
-//! that emits valid DAG JSON can serve as a planner.
+//! A planner returns a `DagSpec` in one A2A JSON data part. Any agent that emits
+//! valid DAG JSON can serve as a planner.
 
 use crate::AetherError;
 use schemars::JsonSchema;
@@ -22,7 +22,7 @@ pub struct DagNode {
     /// IDs of upstream nodes. Empty = entry node.
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Planner's per-node directive, carried to the worker in Envelope metadata.
+    /// Planner's per-node directive, carried to the worker in a message part.
     #[serde(default)]
     pub instruction: Option<String>,
     /// Flat key-value bag for arbitrary per-node configuration.

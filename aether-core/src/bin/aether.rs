@@ -1,6 +1,7 @@
+use aether_core::card_registry::{CardRegistry, DestinationConfig, RegistryPolicy, RegistryStore};
 use aether_core::health_poller::HealthPoller;
 use aether_core::registry_server::make_registry_router;
-use aether_core::registry_store::RegistryStore;
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[tokio::main]
@@ -20,9 +21,41 @@ async fn main() {
         std::process::exit(1);
     });
 
-    HealthPoller::new(store.clone(), Duration::from_secs(poll_interval_secs)).start();
+    let allowed_origins = std::env::var("AETHER_ALLOWED_CARD_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    let destinations = std::env::var("AETHER_DESTINATION_CONFIG_JSON")
+        .ok()
+        .map(|json| serde_json::from_str::<Vec<DestinationConfig>>(&json))
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("Invalid AETHER_DESTINATION_CONFIG_JSON: {e}");
+            std::process::exit(2);
+        })
+        .unwrap_or_default();
+    let registry = CardRegistry::new(
+        store,
+        RegistryPolicy {
+            allowed_origins,
+            allow_loopback_http: std::env::var("AETHER_ALLOW_LOOPBACK_HTTP")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            destinations,
+            failure_threshold: std::env::var("AETHER_CARD_FAILURE_THRESHOLD")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(3),
+            management_token: std::env::var("AETHER_REGISTRY_TOKEN").ok(),
+        },
+    );
 
-    let app = make_registry_router(store, poll_interval_secs);
+    HealthPoller::new(registry.clone(), Duration::from_secs(poll_interval_secs)).start();
+
+    let app = make_registry_router(registry, poll_interval_secs);
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
         .await
         .unwrap_or_else(|e| {
