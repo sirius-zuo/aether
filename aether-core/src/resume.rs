@@ -134,6 +134,7 @@ pub enum OutboxState {
     PossiblySent,
     DeliveryUnknown,
     Accepted,
+    Obsolete,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

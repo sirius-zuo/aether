@@ -167,6 +167,7 @@ fn parse_outbox_state(value: &str) -> OutboxState {
         "pending" => OutboxState::Pending,
         "possibly_sent" => OutboxState::PossiblySent,
         "accepted" => OutboxState::Accepted,
+        "obsolete" => OutboxState::Obsolete,
         _ => OutboxState::DeliveryUnknown,
     }
 }
@@ -190,6 +191,60 @@ pub struct ExecutionAttempt {
 #[derive(Clone)]
 pub struct ExecutionStore {
     conn: Arc<Mutex<Connection>>,
+}
+
+struct OutputAttempt {
+    workflow_id: String,
+    node_id: Option<String>,
+    scope: String,
+    state: String,
+    output: Option<String>,
+    diagnostic: Option<String>,
+}
+
+fn read_attempt_for_output(
+    tx: &rusqlite::Transaction<'_>,
+    attempt_id: &str,
+) -> Result<OutputAttempt, AetherError> {
+    tx.query_row(
+        "SELECT workflow_id,node_id,scope,delivery_state,output_json,diagnostic FROM execution_attempts WHERE attempt_id=?1",
+        [attempt_id],
+        |row| Ok(OutputAttempt {
+            workflow_id: row.get(0)?,
+            node_id: row.get(1)?,
+            scope: row.get(2)?,
+            state: row.get(3)?,
+            output: row.get(4)?,
+            diagnostic: row.get(5)?,
+        }),
+    ).map_err(store_err)
+}
+
+fn write_attempt_output(
+    tx: &rusqlite::Transaction<'_>,
+    attempt_id: &str,
+    attempt: &OutputAttempt,
+    output: &str,
+    now: &str,
+) -> Result<(), AetherError> {
+    if let Some(node_id) = &attempt.node_id {
+        let changed = tx.execute(
+            "UPDATE execution_nodes SET status='done',output=?3,session_id=NULL,approval_id=NULL,kind=NULL,prompt=NULL,gate_deadline=NULL,updated_at=?4 WHERE workflow_id=?1 AND node_id=?2 AND status IN ('pending','running','suspended')",
+            params![attempt.workflow_id,node_id,output,now],
+        ).map_err(store_err)?;
+        if changed != 1 {
+            return Err(store_err("node output commit lost its state race"));
+        }
+    } else if attempt.scope != "planning" {
+        return Err(store_err(
+            "only a planner attempt can commit without a node",
+        ));
+    }
+    tx.execute(
+        "UPDATE execution_attempts SET delivery_state='terminal',output_json=?2,last_remote_state=COALESCE(last_remote_state,'completed'),updated_at=?3 WHERE attempt_id=?1",
+        params![attempt_id,output,now],
+    ).map_err(store_err)?;
+    Ok(())
 }
 
 fn store_err(e: impl ToString) -> AetherError {
@@ -1381,6 +1436,101 @@ impl ExecutionStore {
             .await
     }
 
+    /// Reconcile a confirmed terminal task while the saved answer is still unsent.
+    /// The answer remains in the audit history, and any output is committed with
+    /// the obsolete outbox state so a restart can continue downstream.
+    pub(crate) async fn obsolete_unsent_decision(
+        &self,
+        key: &GateKey,
+        driver_id: &str,
+        remote: &crate::Task,
+        terminal: Result<Value, String>,
+    ) -> Result<Result<Value, String>, AetherError> {
+        let conn = Arc::clone(&self.conn);
+        let (storage_key, _) = gate_key_storage(key).map_err(store_err)?;
+        let attempt_id = key.attempt_id.clone();
+        let driver_id = driver_id.to_owned();
+        let (task_id, context_id) = (remote.id.clone(), remote.context_id.clone());
+        let remote_state = if remote.status.state == crate::TaskState::Completed {
+            "completed".to_owned()
+        } else {
+            format!("{:?}", remote.status.state)
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            let attempt = read_attempt_for_output(&tx, &attempt_id)?;
+            lease_is_held(&tx, &attempt.workflow_id, &driver_id, &now).map_err(store_err)?;
+            let matches_task: bool = tx.query_row(
+                "SELECT task_id=?2 AND context_id=?3 FROM execution_attempts WHERE attempt_id=?1",
+                params![attempt_id, task_id, context_id], |row| row.get(0),
+            ).map_err(store_err)?;
+            if !matches_task {
+                return Err(store_err("terminal response does not match the pinned task and context"));
+            }
+            let changed = tx.execute(
+                "UPDATE execution_gates SET outbound_delivery_state='obsolete',updated_at=?2
+                 WHERE gate_key=?1 AND state='decided' AND outbound_delivery_state='pending'",
+                params![storage_key, now],
+            ).map_err(store_err)?;
+            if changed == 0 {
+                let state: String = tx.query_row(
+                    "SELECT outbound_delivery_state FROM execution_gates WHERE gate_key=?1",
+                    [storage_key], |row| row.get(0),
+                ).map_err(store_err)?;
+                if state == "obsolete" && attempt.state == "terminal" {
+                    return if let Some(output) = attempt.output {
+                        Ok(Ok(serde_json::from_str(&output).map_err(store_err)?))
+                    } else {
+                        Ok(Err(attempt.diagnostic.ok_or_else(|| store_err("missing terminal diagnostic"))?))
+                    };
+                }
+                return Err(store_err("decision delivery state changed before terminal reconciliation"));
+            }
+            if attempt.state != "accepted" {
+                return Err(store_err("attempt is not eligible for terminal reconciliation"));
+            }
+            tx.execute(
+                "UPDATE execution_gates SET state='expired',updated_at=?2
+                 WHERE attempt_id=?1 AND state='open'",
+                params![attempt_id, now],
+            ).map_err(store_err)?;
+            tx.execute(
+                "UPDATE execution_attempts SET last_remote_state=?2 WHERE attempt_id=?1",
+                params![attempt_id, remote_state],
+            ).map_err(store_err)?;
+            match &terminal {
+                Ok(value) => {
+                    let json = serde_json::to_string(value).map_err(store_err)?;
+                    write_attempt_output(&tx, &attempt_id, &attempt, &json, &now)?;
+                }
+                Err(diagnostic) => {
+                    tx.execute(
+                        "UPDATE execution_attempts SET delivery_state='terminal',diagnostic=?2,updated_at=?3 WHERE attempt_id=?1",
+                        params![attempt_id, diagnostic, now],
+                    ).map_err(store_err)?;
+                    if let Some(node) = &attempt.node_id {
+                        tx.execute(
+                            "UPDATE execution_nodes SET status='failed',session_id=NULL,approval_id=NULL,
+                             kind=NULL,prompt=NULL,gate_deadline=NULL,updated_at=?3 WHERE workflow_id=?1 AND node_id=?2",
+                            params![attempt.workflow_id, node, now],
+                        ).map_err(store_err)?;
+                    }
+                    tx.execute(
+                        "UPDATE executions SET status='failed',error=?2,updated_at=?3 WHERE workflow_id=?1",
+                        params![attempt.workflow_id, diagnostic, now],
+                    ).map_err(store_err)?;
+                }
+            }
+            tx.commit().map_err(store_err)?;
+            Ok(terminal)
+        })
+        .await
+        .map_err(store_err)?
+    }
+
     /// Complete a node and its attempt in one transaction so downstream
     /// scheduling can never observe a completed node without its committed value.
     pub async fn commit_output(
@@ -1393,31 +1543,25 @@ impl ExecutionStore {
         let attempt_id = attempt_id.to_owned();
         let driver_id = driver_id.to_owned();
         let output_json = serde_json::to_string(&value).map_err(store_err)?;
-        let now = chrono::Utc::now().to_rfc3339();
         tokio::task::spawn_blocking(move || {
             let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-            let (workflow_id,node_id,scope,state): (String,Option<String>,String,String) = tx.query_row(
-                "SELECT workflow_id,node_id,scope,delivery_state FROM execution_attempts WHERE attempt_id=?1",
-                params![attempt_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
-            ).map_err(|e| e.to_string())?;
-            lease_is_held(&tx,&workflow_id,&driver_id,&now)?;
-            if state != "accepted" { return Err("attempt is not eligible to commit an output".into()); }
-            if let Some(node_id) = node_id {
-                let changed = tx.execute(
-                    "UPDATE execution_nodes SET status='done',output=?3,session_id=NULL,approval_id=NULL,kind=NULL,prompt=NULL,gate_deadline=NULL,updated_at=?4 WHERE workflow_id=?1 AND node_id=?2 AND status IN ('pending','running','suspended')",
-                    params![workflow_id,node_id,output_json,now],
-                ).map_err(|e| e.to_string())?;
-                if changed != 1 { return Err("node output commit lost its state race".into()); }
-            } else if scope != "planning" {
-                return Err("only a planner attempt can commit without a node".into());
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(store_err)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            let attempt = read_attempt_for_output(&tx, &attempt_id)?;
+            lease_is_held(&tx, &attempt.workflow_id, &driver_id, &now).map_err(store_err)?;
+            if attempt.state == "terminal" && attempt.output.as_deref() == Some(&output_json) {
+                return Ok(());
             }
-            tx.execute("UPDATE execution_attempts SET delivery_state='terminal',output_json=?2,last_remote_state=COALESCE(last_remote_state,'completed'),updated_at=?3 WHERE attempt_id=?1", params![attempt_id,output_json,now]).map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())
+            if attempt.state != "accepted" {
+                return Err(store_err("attempt is not eligible to commit an output"));
+            }
+            write_attempt_output(&tx, &attempt_id, &attempt, &output_json, &now)?;
+            tx.commit().map_err(store_err)
         })
         .await
         .map_err(store_err)?
-        .map_err(store_err)
     }
 
     pub async fn create_execution(
