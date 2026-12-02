@@ -2,7 +2,7 @@ use crate::a2a_client::{AgentCard, AgentInterface, ResolvedAgent};
 use crate::error::AetherError;
 use chrono::Utc;
 use reqwest::{redirect::Policy, Client, Url};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -67,6 +67,8 @@ pub struct RegistryStore {
 impl RegistryStore {
     pub fn open(path: &str) -> Result<Self, AetherError> {
         let conn = Connection::open(path).map_err(registry_error)?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(registry_error)?;
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(registry_error)?;
@@ -169,9 +171,30 @@ impl RegistryStore {
             .map_err(registry_error)?;
             tx.commit().map_err(registry_error)?;
         }
+        conn.execute_batch(crate::acp_adapter::store::SCHEMA)
+            .map_err(registry_error)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub(crate) async fn transaction<T, F>(&self, work: F) -> Result<T, AetherError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T, AetherError> + Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(registry_error)?;
+            let result = work(&tx)?;
+            tx.commit().map_err(registry_error)?;
+            Ok(result)
+        })
+        .await
+        .map_err(registry_error)?
     }
 
     pub async fn list(&self) -> Result<Vec<Registration>, AetherError> {

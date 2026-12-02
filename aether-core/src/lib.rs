@@ -1,4 +1,6 @@
 pub mod a2a_client;
+pub mod acp_adapter;
+
 pub mod card_registry;
 pub mod dag;
 pub mod error;
