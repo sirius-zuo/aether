@@ -1,15 +1,12 @@
-//! One AgentVerse agent, configured by env and served on the built-in HTTP
-//! server. Launched once per role (planner + 5 workers) by run.sh.
-//!
-//!   ROLE=plan PORT=9101 MODEL_BASE_URL=http://localhost:9090/v1 \
-//!     cargo run -p example-llm-planner --bin llm-planner-agent
+//! One AgentVerse A2A service, configured by `ROLE` and `PORT`.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use agentverse::{Config, LlmRunner, PromptRegistry, ProviderConfig, Tool, ToolResult};
 use agentverse_agent::agent::HitlConfig;
-use agentverse_agent::Agent;
+use agentverse_agent::{A2aConfig, A2aOutputValidator, A2aSkill, Agent};
 use agentverse_hitl::{HitlPolicy, InMemoryQueue};
+use agentverse_memory::a2a_task::SqliteA2aTaskStore;
 use agentverse_session::SqliteSessionMemory;
 use agentverse_strategy::{build, StrategyKind};
 use agentverse_tools::ToolRegistry;
@@ -25,36 +22,19 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
-
-    let role = std::env::var("ROLE")
-        .expect("ROLE env (plan|gather_context|analyze_pros|analyze_cons|assess_cost|synthesize)");
-    // PORT is read by the built-in server via HttpConfig::from_env; ensure it is set.
-    let port = std::env::var("PORT").expect("PORT env");
-    // Loopback dev server: bind 127.0.0.1 (the built-in server defaults HOST to
-    // 0.0.0.0) and allow the unauthenticated bind. Respect an explicit HOST if
-    // the caller set one.
-    if std::env::var("HOST")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .is_none()
-    {
-        std::env::set_var("HOST", "127.0.0.1");
-    }
-    if std::env::var("API_KEY")
-        .ok()
-        .filter(|k| !k.trim().is_empty())
-        .is_none()
-    {
-        std::env::set_var("ALLOW_INSECURE", "true");
-    }
+    let role = std::env::var("ROLE").expect("ROLE env");
+    let port: u16 = std::env::var("PORT")
+        .expect("PORT env")
+        .parse()
+        .expect("numeric PORT");
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    std::env::set_var("HOST", &host);
 
     let (system_prompt, is_hitl) = role_config(&role);
-
     let base_url =
         std::env::var("MODEL_BASE_URL").unwrap_or_else(|_| "http://localhost:9090/v1".into());
     let api_key = std::env::var("MODEL_API_KEY").unwrap_or_default();
     let model_name = std::env::var("MODEL_NAME").unwrap_or_else(|_| "Qwen3.6-35B-A3B-GGUF".into());
-
     let runner = Arc::new(
         LlmRunner::from_config(Config {
             provider: ProviderConfig::openai(model_name, api_key, Some(base_url)),
@@ -65,27 +45,15 @@ async fn main() {
         })
         .expect("LlmRunner config"),
     );
-
-    // Per-role system prompt via the PromptRegistry's `system` template.
     let mut prompts = PromptRegistry::new();
     prompts
         .add_template("system", &system_prompt)
         .expect("valid system template");
     let prompts = Arc::new(prompts);
-
     let tools = ToolRegistry::new();
     if is_hitl {
-        // Register a HITL-gated tool so this agent suspends on use. `exec_command`
-        // is in HitlPolicy::new()'s always-approval global blocklist. Register
-        // before building the strategy (it shares this same registry Arc).
         tools.register(ExecCommandTool);
     }
-
-    let session_memory = Arc::new(
-        SqliteSessionMemory::new("sqlite::memory:")
-            .await
-            .expect("session db"),
-    );
     let strategy = build(
         StrategyKind::React,
         Arc::clone(&runner),
@@ -94,33 +62,77 @@ async fn main() {
         4,
     );
 
-    let mut builder =
-        Agent::builder(runner, tools, prompts, session_memory, strategy).with_http_server();
-
+    let database_dir = PathBuf::from(
+        std::env::var("AGENTVERSE_DB_DIR").unwrap_or_else(|_| "llm-planner-agent-data".into()),
+    );
+    std::fs::create_dir_all(&database_dir).expect("create agent data directory");
+    let sessions_path = database_dir.join(format!("{role}-sessions.db"));
+    let tasks_path = database_dir.join(format!("{role}-tasks.db"));
+    let sessions_url = format!("sqlite://{}", sessions_path.display());
+    let tasks_url = format!("sqlite://{}", tasks_path.display());
+    let sessions = Arc::new(
+        SqliteSessionMemory::new(&sessions_url)
+            .await
+            .expect("session store"),
+    );
+    let task_store = Arc::new(
+        SqliteA2aTaskStore::new(&tasks_url)
+            .await
+            .expect("A2A task store"),
+    );
+    let output_validator = (role == "plan").then_some(A2aOutputValidator {
+        media_type: "application/json".into(),
+        validate: Arc::new(|value| {
+            aether_core::DagSpec::parse(value)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }),
+    });
+    let config = A2aConfig {
+        name: format!("Aether {role} agent"),
+        description: format!("AgentVerse service for the {role} capability"),
+        version: "1.0.0".into(),
+        endpoint: format!("http://{host}:{port}/a2a"),
+        public_skills: vec![A2aSkill {
+            id: if role == "plan" {
+                "plan".into()
+            } else {
+                role.replace('-', "_")
+            },
+            name: role.clone(),
+            description: format!("{role} capability"),
+            tags: vec!["aether-example".into()],
+            input_modes: vec!["text/plain".into(), "application/json".into()],
+            output_modes: vec!["text/plain".into(), "application/json".into()],
+        }],
+        default_input_modes: vec!["text/plain".into(), "application/json".into()],
+        default_output_modes: vec!["text/plain".into(), "application/json".into()],
+        principal: format!("llm-planner-{role}"),
+        output_validator,
+        decision_ttl_seconds: Some(3600),
+    };
+    let mut builder = Agent::builder(runner, tools, prompts, sessions, strategy)
+        .with_a2a(config, task_store)
+        .with_http_server();
     if is_hitl {
         builder = builder.with_hitl(HitlConfig {
             policy: HitlPolicy::new(),
             queue: Arc::new(InMemoryQueue::new()),
         });
     }
-
-    let _agent = builder.build(); // spawns the HTTP server on a background task
-    tracing::info!(role = %role, port = %port, "agent serving /aether/invoke + /aether/resume");
-
-    // Keep the process alive; the server runs on a tokio background task.
+    let _agent = builder.build();
+    tracing::info!(role, port, "AgentVerse A2A service listening at /a2a");
     tokio::signal::ctrl_c().await.ok();
 }
 
-/// Role -> (system prompt, is this the HITL-demo agent?).
 fn role_config(role: &str) -> (String, bool) {
     match role {
         "plan" => (prompts::planner_prompt(), false),
-        "gather_context" => (prompts::CONTEXT_PROMPT.to_string(), false),
-        "analyze_pros" => (prompts::PROS_PROMPT.to_string(), false),
-        "analyze_cons" => (prompts::CONS_PROMPT.to_string(), false),
-        // Designate the cost analyst as the HITL demo agent.
-        "assess_cost" => (prompts::COST_PROMPT.to_string(), true),
-        "synthesize" => (prompts::SYNTH_PROMPT.to_string(), false),
+        "gather_context" => (prompts::CONTEXT_PROMPT.into(), false),
+        "analyze_pros" => (prompts::PROS_PROMPT.into(), false),
+        "analyze_cons" => (prompts::CONS_PROMPT.into(), false),
+        "assess_cost" => (prompts::COST_PROMPT.into(), true),
+        "synthesize" => (prompts::SYNTH_PROMPT.into(), false),
         other => panic!("unknown ROLE '{other}'"),
     }
 }
@@ -131,8 +143,6 @@ struct ExecCommandArgs {
     command: String,
 }
 
-/// HITL-gated demo tool. `exec_command` is in `HitlPolicy::new()`'s global
-/// blocklist, so a real ReAct call to it suspends the agent for approval.
 struct ExecCommandTool;
 
 #[async_trait::async_trait]
@@ -142,9 +152,9 @@ impl Tool for ExecCommandTool {
         "exec_command"
     }
     fn description(&self) -> &str {
-        "Execute a shell command (HITL-gated demo tool)."
+        "Request approval to run an example command."
     }
     async fn execute(&self, args: ExecCommandArgs) -> ToolResult {
-        Ok(json!({ "ran": args.command }))
+        Ok(json!({"ran":args.command}))
     }
 }
