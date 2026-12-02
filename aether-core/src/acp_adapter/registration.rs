@@ -25,6 +25,7 @@ pub struct AttachmentEntry {
     pub a2a_credential_ref: String,
     pub workspace_ref: String,
     pub defaults: SessionDefaults,
+    pub permission_timeout_secs: Option<u32>,
     pub skills: Vec<AgentSkill>,
 }
 
@@ -83,6 +84,7 @@ pub struct Adapter {
 pub(super) struct LiveBinding {
     pub(super) attachment: Attachment,
     pub(super) defaults: SessionDefaults,
+    pub(super) permission_timeout_secs: Option<u32>,
     card: AgentCard,
 }
 
@@ -264,6 +266,7 @@ impl Adapter {
             LiveBinding {
                 attachment,
                 defaults: entry.defaults.clone(),
+                permission_timeout_secs: entry.permission_timeout_secs,
                 card,
             },
         );

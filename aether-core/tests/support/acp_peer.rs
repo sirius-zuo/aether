@@ -17,6 +17,10 @@ impl Drop for Peer {
 }
 
 pub async fn peer(name: &'static str) -> Peer {
+    peer_with_session_barrier(name, false).await
+}
+
+pub async fn peer_with_session_barrier(name: &'static str, hold_new: bool) -> Peer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/acp", listener.local_addr().unwrap());
     let (observed, requests) = mpsc::unbounded_channel();
@@ -53,7 +57,7 @@ pub async fn peer(name: &'static str) -> Peer {
                     }
                     let result = match request["method"].as_str() {
                         Some("initialize") => json!({"protocolVersion":1,"agentInfo":{"name":name,"version":"fixture"},"agentCapabilities":{"loadSession":true}}),
-                        Some("session/new") => {
+                        Some("session/new") if !hold_new => {
                             sessions += 1;
                             json!({"sessionId":format!("{name}-{sessions}")})
                         }

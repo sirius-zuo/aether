@@ -246,7 +246,7 @@ impl AdapterStore {
         self.registry
             .transaction(move |tx| {
                 let message = request.message;
-                let fingerprint = encode(&serde_json::to_value(&message).map_err(error)?)?;
+                let fingerprint = fingerprint(&message)?;
                 if let Some(accepted) =
                     lookup_receipt(tx, &binding, &principal, &message.message_id, &fingerprint)?
                 {
@@ -408,7 +408,7 @@ pub(crate) fn write_transition(
     task: &Task,
     mut permissions: Vec<Permission>,
 ) -> Result<bool, AetherError> {
-    let terminal = is_terminal(task.status.state);
+    let terminal = is_terminal(task.status.state) || task.status.state == TaskState::AuthRequired;
     if terminal {
         for permission in &mut permissions {
             permission.state = match permission.state {
@@ -648,5 +648,72 @@ impl AdapterStore {
             }
             Ok((tasks, cursor, count))
         }).await
+    }
+}
+
+pub(crate) fn fingerprint(message: &crate::Message) -> Result<String, AetherError> {
+    encode(&serde_json::to_value(message).map_err(error)?)
+}
+
+impl AdapterStore {
+    pub(crate) async fn receipt(
+        &self,
+        binding: &str,
+        principal: &str,
+        message: &crate::Message,
+    ) -> Result<Option<Acceptance>, AetherError> {
+        let (binding, principal, id) = (
+            binding.to_owned(),
+            principal.to_owned(),
+            message.message_id.clone(),
+        );
+        let fingerprint = fingerprint(message)?;
+        self.registry
+            .transaction(move |tx| lookup_receipt(tx, &binding, &principal, &id, &fingerprint))
+            .await
+    }
+
+    pub(crate) async fn commit_decision(
+        &self,
+        binding: &str,
+        principal: &str,
+        revision: i64,
+        task: Task,
+        permissions: Vec<Permission>,
+        message: crate::Message,
+    ) -> Result<Acceptance, AetherError> {
+        let (binding, principal) = (binding.to_owned(), principal.to_owned());
+        let fingerprint = fingerprint(&message)?;
+        self.registry
+            .transaction(move |tx| {
+                if let Some(accepted) =
+                    lookup_receipt(tx, &binding, &principal, &message.message_id, &fingerprint)?
+                {
+                    return Ok(accepted);
+                }
+                if !write_transition(tx, &binding, &principal, revision, &task, permissions)? {
+                    return Err(error(
+                        "task changed before the permission answer could be accepted",
+                    ));
+                }
+                let receipt_revision = revision + 1;
+                insert_receipt(
+                    tx,
+                    &binding,
+                    &principal,
+                    &message.message_id,
+                    &fingerprint,
+                    &task.id,
+                    receipt_revision,
+                )?;
+                let task = load_task(tx, &binding, &principal, &task.id)?
+                    .ok_or_else(|| error("task disappeared"))?;
+                Ok(Acceptance {
+                    task,
+                    is_new: true,
+                    receipt_revision,
+                })
+            })
+            .await
     }
 }

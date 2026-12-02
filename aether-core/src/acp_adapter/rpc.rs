@@ -1,7 +1,8 @@
 use super::{
+    approval::{Answer, Questions},
     attachment::{AcpError, TurnEvent},
     registration::{Adapter, LiveBinding, RegisterInstance},
-    store::{is_terminal, Binding, StoredTask, TaskFilter},
+    store::{is_terminal, Acceptance, Binding, PermissionState, StoredTask, TaskFilter},
     turn::{prompt_parts, PromptPart, TurnOutput},
 };
 use crate::{AetherError, Message, Part, SendMessageRequest, Task, TaskState, TaskStatus};
@@ -22,7 +23,12 @@ use uuid::Uuid;
 pub(super) type Control = mpsc::Sender<TurnCommand>;
 
 pub(super) enum TurnCommand {
-    Cancel(oneshot::Sender<Result<(), String>>),
+    Cancel(Option<oneshot::Sender<()>>),
+    Answer {
+        message: Message,
+        answer: Answer,
+        reply: oneshot::Sender<Result<Acceptance, RpcError>>,
+    },
 }
 
 pub(crate) fn routes(adapter: Adapter) -> Router {
@@ -69,7 +75,7 @@ struct RpcRequest {
     params: Value,
 }
 
-struct RpcError {
+pub(super) struct RpcError {
     code: i32,
     message: String,
 }
@@ -238,6 +244,9 @@ async fn send(
     if params.message.role != "ROLE_USER" {
         return Err(RpcError::invalid("expected a user message"));
     }
+    if params.message.task_id.is_some() {
+        return follow_up(adapter, binding, principal, params).await;
+    }
     let parts = prompt_parts(&params.message.parts)
         .map_err(|error| RpcError::invalid(error.to_string()))?;
     let request = SendMessageRequest::new(params.message);
@@ -270,6 +279,65 @@ async fn send(
         accepted.task.task
     } else {
         wait(adapter, binding, principal, &accepted.task.task.id, None).await?
+    };
+    Ok(json!({"task":with_history(task, params.configuration.history_length)}))
+}
+
+async fn follow_up(
+    adapter: &Adapter,
+    binding: &Binding,
+    principal: &str,
+    params: SendParams,
+) -> Result<Value, RpcError> {
+    let message = params.message;
+    let id = message.task_id.as_deref().unwrap_or_default().to_owned();
+    let stored = lookup(adapter, binding, principal, &id).await?;
+    if message.context_id.as_deref() != Some(stored.task.context_id.as_str()) {
+        return Err(RpcError::invalid("task and context do not match"));
+    }
+    let answer = Answer::parse(&message).map_err(RpcError::invalid)?;
+    let receipt = adapter
+        .store
+        .receipt(&binding.id, principal, &message)
+        .await
+        .map_err(|error| RpcError::invalid(error.to_string()))?;
+    let accepted = if let Some(receipt) = receipt {
+        receipt
+    } else {
+        let control = adapter.controls.lock().await.get(&id).cloned();
+        let (reply, accepted) = oneshot::channel();
+        let mut in_flight = false;
+        if let Some(control) = control {
+            in_flight = control
+                .send(TurnCommand::Answer {
+                    message: message.clone(),
+                    answer,
+                    reply,
+                })
+                .await
+                .is_ok();
+        }
+        match if in_flight { accepted.await.ok() } else { None } {
+            Some(result) => result?,
+            None => adapter
+                .store
+                .receipt(&binding.id, principal, &message)
+                .await
+                .map_err(|error| RpcError::invalid(error.to_string()))?
+                .ok_or_else(|| RpcError::invalid("task has no live permission request"))?,
+        }
+    };
+    let task = if params.configuration.return_immediately {
+        accepted.task.task
+    } else {
+        wait(
+            adapter,
+            binding,
+            principal,
+            &id,
+            Some(accepted.receipt_revision),
+        )
+        .await?
     };
     Ok(json!({"task":with_history(task, params.configuration.history_length)}))
 }
@@ -421,12 +489,11 @@ async fn cancel(
             .ok_or_else(|| RpcError::new(-32002, "task has no live turn"))?;
         let (reply, done) = oneshot::channel();
         control
-            .send(TurnCommand::Cancel(reply))
+            .send(TurnCommand::Cancel(Some(reply)))
             .await
             .map_err(|_| RpcError::new(-32002, "task has no live turn"))?;
         done.await
-            .map_err(|_| RpcError::new(-32002, "task has no live turn"))?
-            .map_err(|error| RpcError::new(-32002, error))?;
+            .map_err(|_| RpcError::new(-32002, "task has no live turn"))?;
         // Wait for the confirmed outcome, even if the previous state contained
         // an input request.
         let mut wake = adapter.revision.subscribe();
@@ -523,33 +590,118 @@ async fn drive(
         return Ok(());
     }
     revision += 1;
-    let mut turn = live.attachment.prompt(&session, parts).await?;
+    let mut turn = live.attachment.prompt(&session, parts.clone()).await?;
     let mut output = TurnOutput::default();
+    let mut questions = Questions::default();
     let mut cancel_until = None;
+    let mut can_restore = stored.session_id.is_some();
     loop {
         let result = tokio::select! {
             event = turn.next() => match event {
                 Some(TurnEvent::Update(update)) => {
+                    can_restore = false;
                     if let Some(progress) = output.update(update) {
-                        status(&mut task, TaskState::Working, Some(Part::data(progress)));
+                        if task.status.state != TaskState::InputRequired {
+                            status(&mut task, TaskState::Working, Some(Part::data(progress)));
+                        }
                     }
                     task.artifacts = output.artifacts(false);
-                    if !save(adapter, binding, principal, revision, task.clone(), vec![]).await? { return Ok(()); }
+                    if !save(adapter, binding, principal, revision, task.clone(), questions.records.clone()).await? { return Ok(()); }
                     revision += 1;
                     continue;
                 }
                 Some(TurnEvent::Permission(request)) => {
-                    request.callback.respond(&live.attachment, None).await?;
+                    can_restore = false;
+                    if cancel_until.is_some() {
+                        request.callback.respond(&live.attachment, None).await?;
+                        continue;
+                    }
+                    questions.queue(request)?;
+                    questions.publish(&mut task, live.permission_timeout_secs);
+                    if !save(adapter, binding, principal, revision, task.clone(), questions.records.clone()).await? { return Ok(()); }
+                    revision += 1;
+                    continue;
+                }
+                Some(TurnEvent::Finished(Err(AcpError::Remote { code: -32002, .. }))) if can_restore && cancel_until.is_none() => {
+                    // The peer explicitly rejected an unknown session before any
+                    // turn updates. Loading here cannot repeat an accepted turn.
+                    can_restore = false;
+                    live.attachment.load_session(&session, &live.defaults).await.map_err(|error|
+                        AcpError::Protocol(format!("ACP session continuity could not be restored: {error}")))?;
+                    turn = live.attachment.prompt(&session, parts.clone()).await?;
                     continue;
                 }
                 Some(TurnEvent::Finished(result)) => result,
                 None => Err(AcpError::Transport("turn ended before its outcome was reported".into())),
             },
-            Some(TurnCommand::Cancel(reply)) = commands.recv() => {
-                let result = turn.cancel().await;
-                let _ = reply.send(result.as_ref().map(|_| ()).map_err(ToString::to_string));
-                if result.is_ok() && cancel_until.is_none() {
-                    cancel_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+            Some(command) = next_command(&mut commands, questions.expiry()) => {
+                match command {
+                    TurnCommand::Cancel(reply) => {
+                        if cancel_until.is_some() {
+                            if let Some(reply) = reply { let _ = reply.send(()); }
+                            continue;
+                        }
+                        questions.close_open();
+                        status(&mut task, TaskState::Working, Some(Part::text("Stopping ACP turn")));
+                        if !save(adapter, binding, principal, revision, task.clone(), questions.records.clone()).await? { return Ok(()); }
+                        revision += 1;
+                        let stopping = async {
+                            questions.cancel_callbacks(&live.attachment).await?;
+                            turn.cancel().await
+                        }.await;
+                        if let Some(reply) = reply { let _ = reply.send(()); }
+                        if let Err(error) = stopping {
+                            if matches!(error, AcpError::Transport(_)) {
+                                return Err(error);
+                            }
+                            // The prompt can finish while the cancellation is being
+                            // issued. Consume the peer's recorded stop reason.
+                        }
+                        cancel_until = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+                    }
+                    TurnCommand::Answer { message, answer, reply } => {
+                        let duplicate = adapter.store.receipt(&binding.id, principal, &message).await;
+                        match duplicate {
+                            Ok(Some(receipt)) => { let _ = reply.send(Ok(receipt)); continue; }
+                            Err(error) => { let _ = reply.send(Err(RpcError::invalid(error.to_string()))); continue; }
+                            Ok(None) => {}
+                        }
+                        let index = match questions.selected(&answer) {
+                            Ok(index) => index,
+                            Err(error) => { let _ = reply.send(Err(RpcError::invalid(error))); continue; }
+                        };
+                        let mut claimed = questions.records.clone();
+                        claimed[index].state = PermissionState::Claimed;
+                        claimed[index].decision_message_id = Some(message.message_id.clone());
+                        claimed[index].selected_option = Some(answer.option_id.clone());
+                        let mut answering = task.clone();
+                        answering.history.push(message.clone());
+                        status(&mut answering, TaskState::Working, None);
+                        let accepted = adapter.store.commit_decision(&binding.id, principal, revision,
+                            answering.clone(), claimed.clone(), message).await;
+                        match accepted {
+                            Err(error) => {
+                                let _ = reply.send(Err(RpcError::invalid(error.to_string())));
+                                continue;
+                            }
+                            Ok(accepted) if !accepted.is_new => {
+                                let _ = reply.send(Ok(accepted));
+                                continue;
+                            }
+                            Ok(accepted) => {
+                                let _ = reply.send(Ok(accepted));
+                            }
+                        }
+                        task = answering;
+                        questions.records = claimed;
+                        revision += 1;
+                        adapter.notify();
+                        questions.signal(&live.attachment, &answer.request_id, &answer.option_id).await?;
+                        questions.records[index].state = PermissionState::Answered;
+                        questions.publish(&mut task, live.permission_timeout_secs);
+                        if !save(adapter, binding, principal, revision, task.clone(), questions.records.clone()).await? { return Ok(()); }
+                        revision += 1;
+                    }
                 }
                 continue;
             },
@@ -563,8 +715,29 @@ async fn drive(
         let (state, diagnostic, artifacts) = output.finish(result);
         task.artifacts = artifacts;
         status(&mut task, state, diagnostic.map(Part::text));
-        save(adapter, binding, principal, revision, task, vec![]).await?;
+        save(
+            adapter,
+            binding,
+            principal,
+            revision,
+            task,
+            questions.records,
+        )
+        .await?;
         return Ok(());
+    }
+}
+
+async fn next_command(
+    commands: &mut mpsc::Receiver<TurnCommand>,
+    expiry: Option<tokio::time::Instant>,
+) -> Option<TurnCommand> {
+    match expiry {
+        Some(deadline) => tokio::select! {
+            command = commands.recv() => command,
+            _ = tokio::time::sleep_until(deadline) => Some(TurnCommand::Cancel(None)),
+        },
+        None => commands.recv().await,
     }
 }
 

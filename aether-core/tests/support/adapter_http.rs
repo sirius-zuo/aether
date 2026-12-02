@@ -26,6 +26,10 @@ impl Drop for Host {
 }
 
 pub async fn host(url: &str) -> Host {
+    host_with_timeout(url, None).await
+}
+
+pub async fn host_with_timeout(url: &str, permission_timeout_secs: Option<u32>) -> Host {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let db = tempfile::NamedTempFile::new().unwrap();
@@ -47,6 +51,7 @@ pub async fn host(url: &str) -> Host {
             cwd: "/agent/workspace".into(),
             mcp_servers: vec![],
         },
+        permission_timeout_secs,
         skills: vec![AgentSkill {
             id: "review".into(),
             name: "Review".into(),
