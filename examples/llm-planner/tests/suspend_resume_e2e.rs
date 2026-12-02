@@ -27,6 +27,8 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+const E2E_BEARER_TOKEN: &str = "aether-suspend-resume-e2e-token";
+
 struct DeterministicStrategy {
     role: &'static str,
     calls: Arc<AtomicUsize>,
@@ -173,6 +175,10 @@ async fn start_agent(
 
 #[tokio::test]
 async fn restart_recovers_original_gate_and_keyed_fan_in_once() {
+    // This integration test is run as an isolated one-test process. AgentVerse
+    // snapshots API_KEY when its HTTP auth middleware first handles a request.
+    std::env::set_var("API_KEY", E2E_BEARER_TOKEN);
+
     let temp = TempDir::new().unwrap();
     let left_calls = Arc::new(AtomicUsize::new(0));
     let right_calls = Arc::new(AtomicUsize::new(0));
@@ -235,7 +241,7 @@ async fn restart_recovers_original_gate_and_keyed_fan_in_once() {
 
     let execution = ExecutionStore::open(execution_path.to_str().unwrap()).unwrap();
     let credentials: std::collections::HashMap<String, String> =
-        [("local-e2e".to_string(), "unused-loopback-token".to_string())].into();
+        [("local-e2e".to_string(), E2E_BEARER_TOKEN.to_string())].into();
     let orchestrator =
         Orchestrator::new(registry, execution.clone()).with_credentials(credentials.clone());
     let workflow_id = Uuid::new_v4();
