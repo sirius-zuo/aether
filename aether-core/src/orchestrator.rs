@@ -432,6 +432,11 @@ impl Orchestrator {
                 .filter(|node| matches!(node.status, crate::NodeStatus::Skipped))
                 .map(|node| node.node_id.clone())
                 .collect();
+            let suspended: HashSet<String> = nodes
+                .iter()
+                .filter(|node| matches!(node.status, crate::NodeStatus::Suspended))
+                .map(|node| node.node_id.clone())
+                .collect();
             let remaining: Vec<_> = dag
                 .nodes
                 .iter()
@@ -473,7 +478,8 @@ impl Orchestrator {
             let ready: Vec<_> = eligible
                 .into_iter()
                 .filter(|node| {
-                    !skipped.contains(&node.id)
+                    !suspended.contains(&node.id)
+                        && !skipped.contains(&node.id)
                         && !node.depends_on.iter().any(|dep| skipped.contains(dep))
                         && (node.depends_on.is_empty()
                             || programmatic.is_none_or(|workflow| {
@@ -484,6 +490,13 @@ impl Orchestrator {
                 })
                 .collect();
             if ready.is_empty() {
+                if !suspended.is_empty() {
+                    let _ = self
+                        .execution_store
+                        .finish_execution(&wid, ExecutionStatus::Suspended, None, None)
+                        .await;
+                    return Outcome::Suspended { workflow_id };
+                }
                 if had_eligible {
                     continue;
                 }
@@ -1009,6 +1022,17 @@ impl Orchestrator {
             Ok(v) => v,
             Err(e) => return failed("", e),
         } {
+            if attempt.delivery_state == DeliveryState::Terminal {
+                if attempt.output.is_some() {
+                    continue;
+                }
+                return failed(
+                    attempt.owner.scope.node_id().unwrap_or("planner"),
+                    attempt
+                        .diagnostic
+                        .unwrap_or_else(|| "saved remote attempt is terminal".into()),
+                );
+            }
             if attempt.delivery_state == DeliveryState::DeliveryUnknown && attempt.task_id.is_none()
             {
                 return failed(
@@ -1031,30 +1055,27 @@ impl Orchestrator {
                     Ok(t) => t,
                     Err(e) => return failed("", e),
                 };
-                if remote.status.state == TaskState::Completed && attempt.output.is_none() {
-                    let value = match task_output(&remote) {
-                        Ok(v) => v,
-                        Err(e) => return failed("", e),
-                    };
-                    if attempt.owner.scope == AttemptScope::Planning {
-                        let _ = self
-                            .execution_store
-                            .update_remote_state(&attempt.attempt_id, driver, "completed")
-                            .await;
-                        let _ = self
+                match self
+                    .poll_task(client, &attempt.target, remote, &attempt.attempt_id, driver)
+                    .await
+                {
+                    Ok(InvocationResult::Direct(value) | InvocationResult::Completed(value))
+                        if attempt.output.is_none() =>
+                    {
+                        if let Err(error) = self
                             .execution_store
                             .commit_output(&attempt.attempt_id, driver, value)
-                            .await;
-                    } else {
-                        let _ = self
-                            .execution_store
-                            .update_remote_state(&attempt.attempt_id, driver, "completed")
-                            .await;
-                        let _ = self
-                            .execution_store
-                            .commit_output(&attempt.attempt_id, driver, value)
-                            .await;
+                            .await
+                        {
+                            return failed("", error);
+                        }
                     }
+                    Ok(_) | Err(InvocationError::Parked) => {}
+                    Err(
+                        InvocationError::Unknown(error)
+                        | InvocationError::Failed(error)
+                        | InvocationError::Retryable(error),
+                    ) => return failed("", error),
                 }
             }
         }
@@ -1416,10 +1437,23 @@ impl Orchestrator {
                         .find(|a| a.owner.scope.node_id() == Some(node_id.as_str()))
                     {
                         if let Some(task_id) = attempt.task_id.as_deref() {
-                            if let Ok(client) = self.client(&attempt.target) {
-                                let _ =
-                                    client.cancel_task(&attempt.target.interface, task_id).await;
-                            }
+                            let outcome = match self.client(&attempt.target) {
+                                Ok(client) => match client
+                                    .cancel_task(&attempt.target.interface, task_id)
+                                    .await
+                                {
+                                    Ok(task) => format!(
+                                        "accepted with remote state {:?}",
+                                        task.status.state
+                                    ),
+                                    Err(error) => format!("failed: {error}"),
+                                },
+                                Err(error) => format!("not attempted: {error}"),
+                            };
+                            let _ = self
+                                .execution_store
+                                .record_cancel_outcome(&attempt.attempt_id, &outcome)
+                                .await;
                         }
                     }
                 }

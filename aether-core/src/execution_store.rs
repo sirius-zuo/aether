@@ -1755,6 +1755,28 @@ impl ExecutionStore {
         .map_err(store_err)
     }
 
+    /// Record the best-effort remote cancellation outcome without replacing the
+    /// independently persisted remote task state or local expiry failure.
+    pub async fn record_cancel_outcome(
+        &self,
+        attempt_id: &str,
+        outcome: &str,
+    ) -> Result<(), AetherError> {
+        self.exec_write(
+            "UPDATE execution_attempts
+             SET diagnostic=CASE WHEN diagnostic IS NULL THEN ?2
+                                 ELSE diagnostic || char(10) || ?2 END,
+                 updated_at=?3
+             WHERE attempt_id=?1",
+            vec![
+                Some(attempt_id.into()),
+                Some(format!("remote cancel outcome: {outcome}")),
+                Some(chrono::Utc::now().to_rfc3339()),
+            ],
+        )
+        .await
+    }
+
     /// Claim `workflow_id` for driving under `driver`, leasing until
     /// `lease_expiry_rfc3339`. Succeeds when the row is unclaimed, already held
     /// by `driver`, or its lease has expired (`lease_expiry < now`).
