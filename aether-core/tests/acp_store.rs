@@ -83,9 +83,10 @@ async fn receipts_claims_sessions_and_decision_survive_a_reopen() {
         .await
         .unwrap()
         .is_none());
-    a.attach_session(&binding.id, "caller-a", context, "peer-session")
+    assert!(a
+        .attach_session(&binding.id, "caller-a", id, task.revision, "peer-session")
         .await
-        .unwrap();
+        .unwrap());
     let (left, right) = tokio::join!(
         a.claim_dispatch(&binding.id, "caller-a", id, task.revision),
         b.claim_dispatch(&binding.id, "caller-a", id, task.revision)

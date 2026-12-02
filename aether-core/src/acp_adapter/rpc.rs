@@ -25,7 +25,7 @@ pub(super) type Control = mpsc::Sender<TurnCommand>;
 pub(super) enum TurnCommand {
     Cancel(Option<oneshot::Sender<()>>),
     Answer {
-        message: Message,
+        message: Box<Message>,
         answer: Answer,
         reply: oneshot::Sender<Result<Acceptance, RpcError>>,
     },
@@ -351,7 +351,7 @@ async fn follow_up(
         if let Some(control) = control {
             in_flight = control
                 .send(TurnCommand::Answer {
-                    message: message.clone(),
+                    message: Box::new(message.clone()),
                     answer,
                     reply,
                 })
@@ -635,11 +635,14 @@ async fn drive(
                         AcpError::Protocol(format!("could not establish ACP session: {error}"))
                     }
                 })?;
-            adapter
+            if !adapter
                 .store
-                .attach_session(&binding.id, principal, &task.context_id, &session)
+                .attach_session(&binding.id, principal, &task.id, stored.revision, &session)
                 .await
-                .map_err(persistence)?;
+                .map_err(persistence)?
+            {
+                return Ok(());
+            }
             session
         }
     };
@@ -744,10 +747,10 @@ async fn drive(
                         claimed[index].decision_message_id = Some(message.message_id.clone());
                         claimed[index].selected_option = Some(answer.option_id.clone());
                         let mut answering = task.clone();
-                        answering.history.push(message.clone());
+                        answering.history.push((*message).clone());
                         status(&mut answering, TaskState::Working, None);
                         let accepted = adapter.store.commit_decision(&binding.id, principal, revision,
-                            answering.clone(), claimed.clone(), message).await;
+                            answering.clone(), claimed.clone(), *message).await;
                         match accepted {
                             Err(error) => {
                                 let _ = reply.send(Err(RpcError::invalid(error.to_string())));

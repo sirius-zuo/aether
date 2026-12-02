@@ -120,19 +120,9 @@ exec "$AETHER_FIXTURE_NATIVE_CODEX" "$@"
         let events = trace.clone();
         let forwarder = tokio::spawn(async move {
             let (connection, _) = listener.accept().await.unwrap();
-            let mut ws = accept_hdr_async(
-                connection,
-                |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                    assert_eq!(request.uri().path(), "/acp");
-                    assert_eq!(
-                        request.headers()["authorization"],
-                        "Bearer fixture-attachment"
-                    );
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
+            let mut ws = accept_hdr_async(connection, crate::acp_peer::FixtureHandshake)
+                .await
+                .unwrap();
             loop {
                 tokio::select! {
                     incoming = ws.next() => match incoming {

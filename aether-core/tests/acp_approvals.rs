@@ -422,3 +422,59 @@ async fn expired_permission_is_closed_and_cancels_original_turn() {
         .is_some());
     peer.send.send(stop(&prompt, "cancelled")).unwrap();
 }
+
+#[tokio::test]
+async fn cancelled_session_creation_cannot_bind_its_successors_context() {
+    let mut peer = acp_peer::peer_with_session_barrier("acp", true).await;
+    let host = host(&peer.url).await;
+    let registered = host.register().await;
+    let url = registered.endpoint.as_str();
+    peer.requests.recv().await.unwrap();
+    let original = rpc(
+        &host.client,
+        url,
+        "SendMessage",
+        json!({
+            "message":{"messageId":"first","role":"ROLE_USER","parts":[{"text":"Review"}]},
+            "configuration":{"returnImmediately":true}
+        }),
+    )
+    .await;
+    let task = &original["result"]["task"];
+    let old = peer.requests.recv().await.unwrap();
+    assert_eq!(old["method"], "session/new");
+    assert_eq!(
+        rpc(&host.client, url, "CancelTask", json!({"id":task["id"]})).await["result"]["status"]
+            ["state"],
+        "TASK_STATE_CANCELED"
+    );
+    let successor = rpc(
+        &host.client,
+        url,
+        "SendMessage",
+        json!({
+            "message":{"messageId":"successor","role":"ROLE_USER","contextId":task["contextId"],
+                "parts":[{"text":"Continue"}]},"configuration":{"returnImmediately":true}
+        }),
+    )
+    .await;
+    assert!(successor["result"]["task"]["id"].is_string());
+    let new = peer.requests.recv().await.unwrap();
+    assert_eq!(new["method"], "session/new");
+    peer.send
+        .send(json!({"jsonrpc":"2.0","id":old["id"],"result":{"sessionId":"cancelled"}}))
+        .unwrap();
+    assert!(timeout(Duration::from_millis(100), peer.requests.recv())
+        .await
+        .is_err());
+    peer.send
+        .send(json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"successor"}}))
+        .unwrap();
+    let prompt = timeout(Duration::from_secs(2), peer.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompt["method"], "session/prompt");
+    assert_eq!(prompt["params"]["sessionId"], "successor");
+    peer.send.send(stop(&prompt, "end_turn")).unwrap();
+}

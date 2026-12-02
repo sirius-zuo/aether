@@ -333,13 +333,14 @@ impl AdapterStore {
         &self,
         binding: &str,
         principal: &str,
-        context: &str,
+        task: &str,
+        revision: i64,
         session: &str,
-    ) -> Result<(), AetherError> {
-        let (binding, principal, context, session) = (
+    ) -> Result<bool, AetherError> {
+        let (binding, principal, task, session) = (
             binding.to_owned(),
             principal.to_owned(),
-            context.to_owned(),
+            task.to_owned(),
             session.to_owned(),
         );
         self.registry
@@ -347,15 +348,15 @@ impl AdapterStore {
                 let changed = tx
                     .execute(
                         "UPDATE acp_contexts SET session_id=?1
-                 WHERE binding_id=?2 AND principal=?3 AND id=?4
-                   AND (session_id IS NULL OR session_id=?1)",
-                        params![session, binding, principal, context],
+                 WHERE binding_id=?2 AND principal=?3
+                   AND (session_id IS NULL OR session_id=?1)
+                   AND EXISTS (SELECT 1 FROM acp_tasks t WHERE t.binding_id=?2
+                     AND t.principal=?3 AND t.id=?4 AND t.revision=?5 AND t.terminal=0
+                     AND t.dispatched=0 AND t.context_id=acp_contexts.id)",
+                        params![session, binding, principal, task, revision],
                     )
                     .map_err(error)?;
-                if changed == 0 {
-                    return Err(error("unknown context or session continuity conflict"));
-                }
-                Ok(())
+                Ok(changed == 1)
             })
             .await
     }

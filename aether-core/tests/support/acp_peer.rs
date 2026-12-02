@@ -1,7 +1,26 @@
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
-use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::{
+        handshake::server::{Callback, ErrorResponse, Request, Response},
+        Message,
+    },
+};
+
+pub struct FixtureHandshake;
+
+impl Callback for FixtureHandshake {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        assert_eq!(request.uri().path(), "/acp");
+        assert_eq!(
+            request.headers()["authorization"],
+            "Bearer fixture-attachment"
+        );
+        Ok(response)
+    }
+}
 
 pub struct Peer {
     pub url: String,
@@ -48,19 +67,9 @@ fn run_peer(listener: TcpListener, name: &'static str, hold_new: bool, stop_read
     let (send, mut outgoing) = mpsc::unbounded_channel::<Value>();
     let worker = tokio::spawn(async move {
         let (connection, _) = listener.accept().await.unwrap();
-        let mut ws = accept_hdr_async(
-            connection,
-            |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-                assert_eq!(request.uri().path(), "/acp");
-                assert_eq!(
-                    request.headers()["authorization"],
-                    "Bearer fixture-attachment"
-                );
-                Ok(response)
-            },
-        )
-        .await
-        .unwrap();
+        let mut ws = accept_hdr_async(connection, FixtureHandshake)
+            .await
+            .unwrap();
         let mut sessions = 0;
         loop {
             let result = tokio::select! {
