@@ -1,0 +1,13 @@
+[package]
+name = "text-report"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aether-core = { path = "../../aether-core" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Build independently of the AgentVerse integration examples.
+[workspace]
