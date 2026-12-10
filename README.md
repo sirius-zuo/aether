@@ -97,10 +97,13 @@ The mixed DAG case registers `peer-a` by a manual JSON request and `peer-b` thro
 
 ## Examples
 
+Build a two-step application with a Rust caller and custom Python workers in the [application development guide](APPLICATION_DEVELOPMENT.md).
+
+- [`examples/word-count`](examples/word-count/README.md): run the guide’s word-count application with a Rust caller and two local Python workers.
 - [`examples/agentverse-pipeline`](examples/agentverse-pipeline): submit a programmatic two-node workflow to registered A2A agents.
 - [`examples/llm-planner`](examples/llm-planner): planner-driven fan-out/fan-in with AgentVerse agents and a durable approval gate.
 
-Both examples require the sibling AgentVerse checkout at `../agentverse` for path dependencies. See their READMEs for configuration.
+The pipeline and planner examples require the sibling AgentVerse checkout at `../agentverse` for path dependencies. See their READMEs for configuration.
 
 ## Development
 
